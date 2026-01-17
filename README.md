@@ -1,34 +1,40 @@
-# esp_webrtc_solution
+﻿# ESP32-S3 OpenAI WebRTC Demo
 
-## Introduction
+> **Forked from**: [Espressif esp-webrtc-solution](https://github.com/espressif/esp-webrtc-solution)
 
-This repository provides everything needed to build a WebRTC application.  
-It includes the `esp_webrtc` core code along with its dependent components, such as:  
-- **`esp_capture`**: For capturing media data  
-- **`av_render`**: For playing media data  
+This repository contains a customized ESP32-S3 implementation for real-time voice chat with OpenAI using WebRTC.
 
-Additionally, the repository contains three several demo applications that demonstrate how to use `esp_webrtc`.
+## Hardware Configuration
 
-## Solutions
+- **MCU**: ESP32-S3 (4MB Flash, PSRAM)
+- **Audio Amplifier**: MAX98357A (I2S)
+- **Microphone**: SPH0645 (I2S MEMS)
+- **Display**: SH110X OLED (128x64, I2C)
 
-### 1. OpenAI Realtime Communication Solution
-This demo establishes a WebRTC connection to an OpenAI server for real-time communication.  
-It showcases how to use a customized signaling mechanism to build specialized WebRTC applications.
+## Features
 
-### 2. Doorbell Solution
-This demo implements a doorbell application that can:  
-- Be controlled in real-time by a browser or phone  
-- Send real-time video data to a controller while supporting two-way audio communication
+- Real-time voice chat with OpenAI
+- AI-generated image display on OLED
+- Push-to-Talk (PTT) and Hands-Free modes
+- Acoustic Echo Cancellation (AEC)
+- Voice-controlled functions (lights, volume, door)
 
-### 3. Peer Demo
-This demo mainly show how to use `esp_peer` API to buildup a WebRTC application from scratch.
+## Documentation
 
-### 4. Video Call Solution
-This demo show how to use `esp_webrtc` data channel to build up video call application.
+For complete setup instructions, wiring diagrams, and usage details, see:
 
-### 5. WHIP Publisher Solution
-This demo show how to use `esp_webrtc` to publish streaming data to WHIP server.
+**[OpenAI Demo README](solutions/openai_demo/README.md)**
 
-### 6. Doorbell Local Demo
-This demo sets up a local doorbell application that operates without external signaling servers.  
-An ESP32 series board acts as the signaling server, allowing users to connect directly for WebRTC testing.
+## Quick Start
+
+1. Install ESP-IDF v5.5 VS Code Extension
+2. Clone this repository
+3. Copy `solutions/openai_demo/main/settings.h.example` to `settings.h`
+4. Add your OpenAI API key and WiFi credentials
+5. Build and flash using the ESP-IDF extension
+
+## Credits
+
+Based on [Espressif esp-webrtc-solution](https://github.com/espressif/esp-webrtc-solution)
+
+Customized for MAX98357A/SPH0645 audio hardware by mylawacad

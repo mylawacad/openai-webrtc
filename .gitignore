@@ -1,4 +1,4 @@
-.config
+﻿.config
 *.o
 *.pyc
 
@@ -36,3 +36,13 @@ coverage.info
 coverage_report/
 
 .vscode
+
+# Exclude all solutions except openai_demo
+solutions/doorbell_demo/
+solutions/doorbell_local/
+solutions/peer_demo/
+solutions/videocall_demo/
+solutions/whip_demo/
+
+# Exclude example Arduino projects
+solutions/openai_demo/_example_arduino_projects/
