@@ -1,0 +1,23 @@
+## IDF Component Manager Manifest File
+dependencies:
+  ## Required IDF version
+  idf:
+    version: ">=5.0"
+  capture_audio_src:
+    path: ../../../components/esp_capture/src/impl/capture_audio_src
+  capture_audio_enc:
+    path: ../../../components/esp_capture/src/impl/capture_audio_enc
+  render_impl:
+     path: ../../../components/av_render/render_impl
+  espressif/esp_h264:
+    version: "1.0.4"
+    rules:
+    - if: target in [esp32p4, esp32s3]
+  espressif/esp_lcd_sh1107:
+    version: "*"
+  espressif/esp_new_jpeg:
+    version: "^1.0.0"
+  lvgl/lvgl:
+    version: "^9.4.0"
+  espressif/esp_lvgl_port:
+    version: "^2.7.0"

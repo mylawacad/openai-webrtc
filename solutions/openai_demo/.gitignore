@@ -1,0 +1,103 @@
+# ESP-IDF .gitignore file
+
+# Build artifacts
+build/
+*.bin
+*.elf
+*.map
+
+# SDK configuration
+sdkconfig.old
+sdkconfig.tmp
+sdkconfig.bak
+
+# Dependencies lock file (comment this out if you want to track exact versions)
+dependencies.lock
+
+# Managed components (automatically downloaded)
+managed_components/
+_components_(for_reference)/
+_solutions_(for_reference)/
+
+# API Keys and sensitive information
+main/settings.h
+**/settings.h
+*.key
+*.pem
+*.crt
+secrets.h
+credentials.h
+
+# Backup and archive files
+*.zip
+*.tar.gz
+*.7z
+backup.*
+*_backup.*
+*_old.*
+
+# IDE and editor files
+.vscode/
+.idea/
+*.sublime-project
+*.sublime-workspace
+
+# OS generated files
+.DS_Store
+.DS_Store?
+._*
+.Spotlight-V100
+.Trashes
+ehthumbs.db
+Thumbs.db
+*~
+
+# Log files
+*.log
+logs/
+
+# Flash download tool files
+*.cfg
+
+# Python cache
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.Python
+
+# Virtual environments
+venv/
+env/
+ENV/
+
+# Temporary files
+*.tmp
+*.temp
+*.swp
+*.swo
+*~
+
+# Core dump files
+core
+*.core
+
+# Memory debugging
+*.valgrind
+
+# Documentation build
+docs/_build/
+
+# Test artifacts
+test_results/
+*.test
+
+# Original copies and development artifacts
+_original_copy/
+
+# Monitor session files
+monitor_*.txt
+
+# Custom user settings
+user_config.h
+local_config.h
