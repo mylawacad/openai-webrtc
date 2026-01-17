@@ -1,4 +1,7 @@
 
+# Flash size
+CONFIG_ESPTOOLPY_FLASHSIZE_4MB=y
+
 # Enable SPIRAM
 CONFIG_SPIRAM=y
 
