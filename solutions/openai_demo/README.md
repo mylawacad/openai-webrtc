@@ -95,7 +95,6 @@ This project uses the **ESP-IDF v5.5** extension for Visual Studio Code.
 #### 1. Clone the Repository
 ```bash
 git clone https://github.com/mylawacad/openai-webrtc.git
-cd openai-webrtc/solutions/openai_demo
 ```
 
 #### 2. Configure Settings (WiFi & OpenAI API Key)
@@ -114,19 +113,23 @@ All sensitive configuration is stored in one file that's not committed to git.
 
 #### 3. Build and Flash Using ESP-IDF Extension
 
-1. **Open the Project in VS Code:**
-   - Open VS Code
+1. **Open the Project Folder in VS Code:**
+   - Open VS Code with `solutions/openai_demo` as the workspace folder
    - Go to File → Open Folder
-   - Navigate to and open `openai-webrtc/solutions/openai_demo`
+   - Navigate to and select `openai-webrtc/solutions/openai_demo` (NOT the root `openai-webrtc` folder)
+   - Click "Select Folder" to open it
+   - The ESP-IDF extension will only work correctly if you open this specific folder
+   - Once opened correctly, you should see ESP-IDF buttons (Build, Flash, Monitor) in the **status bar** at the bottom of VS Code
+   - If you don't see these buttons, you've opened the wrong folder - close VS Code and reopen at `solutions/openai_demo`
 
-2. **Select COM Port:**
+2. **Set Espressif Device Target:**
+   - In the VS Code status bar at the bottom, click the **Set Espressif Device Target** button
+   - Select `esp32s3`
+   - Select `JTAG` as the flash method
+
+3. **Select COM Port:**
    - Click the ESP-IDF button in the status bar
    - Select your ESP32-S3's COM port (e.g., COM4)
-
-3. **Set Target (if not already set):**
-   - Press `Ctrl+Shift+P` (or `Cmd+Shift+P` on macOS)
-   - Type "ESP-IDF: Set Espressif Device Target"
-   - Select `esp32s3`
 
 4. **Build the Project:**
    - Press `Ctrl+E` then `B` (or use the Build button in the status bar)
