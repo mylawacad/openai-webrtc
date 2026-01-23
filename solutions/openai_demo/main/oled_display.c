@@ -77,6 +77,16 @@ int oled_display_init(void)
     
     ESP_ERROR_CHECK(esp_lcd_panel_reset(panel_handle));
     ESP_ERROR_CHECK(esp_lcd_panel_init(panel_handle));
+    
+    // Andrew - Configure for 1.3" 128x64 SSD1106/SH1107 display
+    // The esp_lcd_sh1107 driver defaults are for 128x128 displays
+    // Override settings for our 64-row display variant
+    ESP_LOGI(TAG, "Configuring for 64-row display (multiplex=0x3f, offset=0x00)");
+    esp_lcd_panel_io_tx_param(io_handle, 0x00, (uint8_t[]){0xa8}, 1); // Multiplex ratio command
+    esp_lcd_panel_io_tx_param(io_handle, 0x00, (uint8_t[]){0x3f}, 1); // 0x3f = 63+1 = 64 rows (default 0x7f=128)
+    esp_lcd_panel_io_tx_param(io_handle, 0x00, (uint8_t[]){0xd3}, 1); // Display offset command  
+    esp_lcd_panel_io_tx_param(io_handle, 0x00, (uint8_t[]){0x00}, 1); // No offset (default 0x60=96 pixels)
+    
     ESP_ERROR_CHECK(esp_lcd_panel_disp_on_off(panel_handle, true));
     ESP_ERROR_CHECK(esp_lcd_panel_invert_color(panel_handle, true));
     
