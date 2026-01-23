@@ -78,9 +78,11 @@ int oled_display_init(void)
     ESP_ERROR_CHECK(esp_lcd_panel_reset(panel_handle));
     ESP_ERROR_CHECK(esp_lcd_panel_init(panel_handle));
     
-    // Andrew - Configure for 1.3" 128x64 SSD1106/SH1107 display
+    // Andrew - Configure for 1.3" 128x64 SSD1106 display
     // The esp_lcd_sh1107 driver defaults are for 128x128 displays
     // Override settings for our 64-row display variant
+    // TODO#: use https://components.espressif.com/components/tny-robotics/sh1106-esp-idf/versions/1.0.0/readme
+    // TODo#: or use https://github.com/espressif/esp-idf/blob/master/components/esp_lcd/include/esp_lcd_panel_ssd1306.h
     ESP_LOGI(TAG, "Configuring for 64-row display (multiplex=0x3f, offset=0x00)");
     esp_lcd_panel_io_tx_param(io_handle, 0x00, (uint8_t[]){0xa8}, 1); // Multiplex ratio command
     esp_lcd_panel_io_tx_param(io_handle, 0x00, (uint8_t[]){0x3f}, 1); // 0x3f = 63+1 = 64 rows (default 0x7f=128)
