@@ -2,7 +2,7 @@
 
 > **Forked from**: [Espressif esp-webrtc-solution](https://github.com/espressif/esp-webrtc-solution)
 
-This repository contains a customized ESP32-S3 implementation for real-time voice chat with OpenAI using WebRTC.
+This repository contains a customized ESP32-S3 implementation of webrtc openai realtime agents suite for MAX98357A/SPH0645 audio hardware
 
 ## Hardware Configuration
 
