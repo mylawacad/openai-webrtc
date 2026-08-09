@@ -1,4 +1,7 @@
 
+# Flash size
+CONFIG_ESPTOOLPY_FLASHSIZE_4MB=y
+
 # Enable SPIRAM
 CONFIG_SPIRAM=y
 
@@ -30,3 +33,7 @@ CONFIG_PARTITION_TABLE_CUSTOM=y
 CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=256
 CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP=y
 CONFIG_MBEDTLS_EXTERNAL_MEM_ALLOC=y
+
+# Status line font. unscii_8 is 1bpp, so it stays crisp on the 1-bit OLED -
+# the Montserrat fonts are anti-aliased and go mushy once thresholded.
+CONFIG_LV_FONT_UNSCII_8=y

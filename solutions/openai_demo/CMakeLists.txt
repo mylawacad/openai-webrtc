@@ -17,6 +17,8 @@ list(APPEND EXTRA_COMPONENT_DIRS "../common")
 #   message(FATAL_ERROR "Env variable OPENAI_API_KEY must be set")
 # endif()
 
-add_compile_definitions(OPENAI_API_KEY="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")
+# OPENAI_API_KEY is defined in main/settings.h (gitignored) instead of here,
+# so it never ends up committed to git history again.
+# add_compile_definitions(OPENAI_API_KEY="your-openai-api-key-here")
 
 project(openai_demo)

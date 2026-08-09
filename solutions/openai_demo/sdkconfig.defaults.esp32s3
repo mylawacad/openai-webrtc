@@ -7,6 +7,14 @@ CONFIG_SPIRAM_MODE_OCT=y
 CONFIG_SPIRAM_SPEED_120M=y
 CONFIG_ESP32S3_SPIRAM_SUPPORT=y
 
+# 80MHz fallback - swap the two 120M lines above for these if the board hangs at
+# boot ("SPI SRAM memory test" never completes). 120MHz flash/PSRAM is
+# experimental on the ESP32-S3 and was intermittently failing here; the GD flash
+# also logs that high performance mode is unsupported. Tried 2026-08-08: it did
+# fix the boot hang, but was rolled back because the voice sounded different.
+# CONFIG_ESPTOOLPY_FLASHFREQ_80M=y
+# CONFIG_SPIRAM_SPEED_80M=y
+
 CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_240=y
 CONFIG_ESP32S3_INSTRUCTION_CACHE_32KB=y
 CONFIG_ESP32S3_DATA_CACHE_64KB=y

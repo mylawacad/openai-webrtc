@@ -69,6 +69,9 @@ static class_t            *classes = NULL;
 // Image generation state
 static bool image_generation_in_progress = false;
 static esp_http_client_handle_t active_image_client = NULL;
+// Tracks whether a model response is in flight, so response.cancel is only sent
+// when there is something to cancel (otherwise the API returns an error)
+static volatile bool response_active = false;
 
 // Function call state
 static char *current_call_id = NULL;
@@ -77,6 +80,8 @@ static char *current_function_output = NULL;
 // Forward declaration
 static int send_response(char *text);
 static int send_function_output(const char *call_id, const char *output);
+// Reports the outcome of background (async) work back into the conversation
+static int image_report(const char *text);
 
 // Helper function to set function output
 static void set_function_output(const char *format, ...) {
@@ -162,7 +167,9 @@ static int handle_display_text(attribute_t *attr)
     }
 }
 
-static int handle_draw_image(attribute_t *attr)
+// Runs on its own thread (core 0) - does blocking HTTPS + JPEG decode, so it must
+// never be called from the data channel callback (that task carries the audio).
+static int draw_image_blocking(attribute_t *attr)
 {
     if (!attr->s_value || strlen(attr->s_value) == 0) {
         ESP_LOGE(TAG, "No description provided for image generation");
@@ -181,8 +188,9 @@ static int handle_draw_image(attribute_t *attr)
     // Mark generation as in progress
     image_generation_in_progress = true;
     
-    // Clear screen and show loading message
-    oled_display_text("Generating\nimage...", 0, 0);
+    // Clear the content area so no stale text gets repainted over the image.
+    // The "Draw" activity marker is owned by the caller (image_gen_thread).
+    oled_display_text("", 0, 0);
     
     char response_msg[256];
     ESP_LOGI(TAG, "Generating image with prompt: %s", attr->s_value);
@@ -202,7 +210,7 @@ static int handle_draw_image(attribute_t *attr)
     
     if (!request_body) {
         ESP_LOGE(TAG, "Failed to create request JSON");
-        send_response("Error: Failed to create API request.");
+        image_report("Error: Failed to create API request.");
         return -1;
     }
     
@@ -218,7 +226,7 @@ static int handle_draw_image(attribute_t *attr)
     if (!http_response) {
         ESP_LOGE(TAG, "Failed to allocate HTTP response buffer");
         free(request_body);
-        send_response("Error: Out of memory.");
+        image_report("Error: Out of memory.");
         return -1;
     }
     
@@ -236,7 +244,7 @@ static int handle_draw_image(attribute_t *attr)
         free(http_response);
         free(request_body);
         image_generation_in_progress = false;
-        send_response("Error: Failed to initialize HTTP client.");
+        image_report("Error: Failed to initialize HTTP client.");
         return -1;
     }
     
@@ -257,7 +265,7 @@ static int handle_draw_image(attribute_t *attr)
         image_generation_in_progress = false;
         free(http_response);
         free(request_body);
-        send_response("Error: Failed to connect to OpenAI API.");
+        image_report("Error: Failed to connect to OpenAI API.");
         return -1;
     }
     
@@ -271,7 +279,7 @@ static int handle_draw_image(attribute_t *attr)
         active_image_client = NULL;
         image_generation_in_progress = false;
         free(http_response);
-        send_response("Error: Failed to send request.");
+        image_report("Error: Failed to send request.");
         return -1;
     }
     
@@ -328,7 +336,7 @@ static int handle_draw_image(attribute_t *attr)
         active_image_client = NULL;
         image_generation_in_progress = false;
         free(http_response);
-        send_response(response_msg);
+        image_report(response_msg);
         return -1;
     }
     
@@ -345,7 +353,7 @@ static int handle_draw_image(attribute_t *attr)
                 active_image_client = NULL;
                 image_generation_in_progress = false;
                 free(http_response);
-                send_response("Error: Out of memory while receiving response.");
+                image_report("Error: Out of memory while receiving response.");
                 return -1;
             }
             http_response = new_buf;
@@ -358,7 +366,7 @@ static int handle_draw_image(attribute_t *attr)
             active_image_client = NULL;
             image_generation_in_progress = false;
             free(http_response);
-            send_response("Error: Failed to read API response.");
+            image_report("Error: Failed to read API response.");
             return -1;
         } else if (read_len == 0) {
             break; // EOF
@@ -379,7 +387,7 @@ static int handle_draw_image(attribute_t *attr)
     
     if (!response_json) {
         ESP_LOGE(TAG, "Failed to parse JSON response");
-        send_response("Error: Invalid API response.");
+        image_report("Error: Invalid API response.");
         return -1;
     }
     
@@ -388,7 +396,7 @@ static int handle_draw_image(attribute_t *attr)
     if (!cJSON_IsArray(data_array) || cJSON_GetArraySize(data_array) == 0) {
         ESP_LOGE(TAG, "No image data in response");
         cJSON_Delete(response_json);
-        send_response("Error: No image data received.");
+        image_report("Error: No image data received.");
         return -1;
     }
     
@@ -398,7 +406,7 @@ static int handle_draw_image(attribute_t *attr)
     if (!cJSON_IsString(b64_json) || !b64_json->valuestring) {
         ESP_LOGE(TAG, "No b64_json field in response");
         cJSON_Delete(response_json);
-        send_response("Error: Invalid image format in response.");
+        image_report("Error: Invalid image format in response.");
         return -1;
     }
     
@@ -415,7 +423,7 @@ static int handle_draw_image(attribute_t *attr)
     if (!jpeg_data) {
         ESP_LOGE(TAG, "Failed to allocate JPEG buffer");
         cJSON_Delete(response_json);
-        send_response("Error: Out of memory for image decoding.");
+        image_report("Error: Out of memory for image decoding.");
         return -1;
     }
     
@@ -428,7 +436,7 @@ static int handle_draw_image(attribute_t *attr)
     if (decode_ret != 0) {
         ESP_LOGE(TAG, "Base64 decode failed: %d", decode_ret);
         free(jpeg_data);
-        send_response("Error: Failed to decode image data.");
+        image_report("Error: Failed to decode image data.");
         return -1;
     }
     
@@ -444,7 +452,7 @@ static int handle_draw_image(attribute_t *attr)
                  "Error: Failed to initialize JPEG decoder.");
         ESP_LOGE(TAG, "✗ %s (err=%d)", response_msg, decode_err);
         free(jpeg_data);
-        send_response(response_msg);
+        image_report(response_msg);
         return -1;
     }
     
@@ -464,7 +472,7 @@ static int handle_draw_image(attribute_t *attr)
         ESP_LOGE(TAG, "✗ %s (err=%d)", response_msg, decode_err);
         jpeg_dec_close(jpeg_dec);
         free(jpeg_data);
-        send_response(response_msg);
+        image_report(response_msg);
         return -1;
     }
     
@@ -479,7 +487,7 @@ static int handle_draw_image(attribute_t *attr)
         ESP_LOGE(TAG, "✗ %s (err=%d, len=%d)", response_msg, decode_err, outbuf_len);
         jpeg_dec_close(jpeg_dec);
         free(jpeg_data);
-        send_response(response_msg);
+        image_report(response_msg);
         return -1;
     }
     
@@ -491,7 +499,7 @@ static int handle_draw_image(attribute_t *attr)
         ESP_LOGE(TAG, "✗ %s", response_msg);
         jpeg_dec_close(jpeg_dec);
         free(jpeg_data);
-        send_response(response_msg);
+        image_report(response_msg);
         return -1;
     }
     
@@ -510,7 +518,7 @@ static int handle_draw_image(attribute_t *attr)
                  "Error: Failed to decode JPEG.");
         ESP_LOGE(TAG, "✗ %s (err=%d)", response_msg, decode_err);
         jpeg_free_align(output_buf);
-        send_response(response_msg);
+        image_report(response_msg);
         return -1;
     }
     
@@ -526,7 +534,7 @@ static int handle_draw_image(attribute_t *attr)
                  outbuf_len, expected_size);
         ESP_LOGE(TAG, "✗ %s", response_msg);
         jpeg_free_align(output_buf);
-        send_response(response_msg);
+        image_report(response_msg);
         return -1;
     }
     
@@ -543,7 +551,7 @@ static int handle_draw_image(attribute_t *attr)
                  "Error: Out of memory for bitmap conversion.");
         ESP_LOGE(TAG, "✗ %s", response_msg);
         jpeg_free_align(output_buf);
-        send_response(response_msg);
+        image_report(response_msg);
         return -1;
     }
     
@@ -592,19 +600,68 @@ static int handle_draw_image(attribute_t *attr)
                  "Error: Failed to display image (code %d).", display_result);
         ESP_LOGE(TAG, "✗ %s", response_msg);
         free(mono_bitmap);
-        send_response(response_msg);
+        image_report(response_msg);
         return -1;
     }
     
     free(mono_bitmap);
     
     // Success - send positive feedback to AI
-    snprintf(response_msg, sizeof(response_msg), 
-             "Successfully generated and displayed image: %s", attr->s_value);
+    snprintf(response_msg, sizeof(response_msg),
+             "The image is now displayed on the screen: %s", attr->s_value);
     ESP_LOGI(TAG, "✓ %s", response_msg);
     image_generation_in_progress = false;
-    send_response(response_msg);
-    
+    image_report(response_msg);
+
+    return 0;
+}
+
+// Thread body: the prompt is owned here and freed on exit
+static void image_gen_thread(void *arg)
+{
+    char *prompt = (char *)arg;
+    // Runs alongside the conversation, so it shows in the activity zone rather
+    // than replacing the Talking/Thinking state
+    int activity = oled_activity_begin("Drawing");
+    // draw_image_blocking only reads s_value, so a stack attribute is enough
+    attribute_t attr = {
+        .name = "description",
+        .type = ATTRIBUTE_TYPE_STRING,
+        .s_value = prompt,
+    };
+    draw_image_blocking(&attr);
+    oled_activity_end(activity);
+    free(prompt);
+    media_lib_thread_destroy(NULL);
+}
+
+static int handle_draw_image(attribute_t *attr)
+{
+    if (!attr->s_value || strlen(attr->s_value) == 0) {
+        ESP_LOGE(TAG, "No description provided for image generation");
+        set_function_output("Error: No description provided.");
+        return -1;
+    }
+
+    char *prompt = strdup(attr->s_value);
+    if (prompt == NULL) {
+        set_function_output("Error: Out of memory.");
+        return -1;
+    }
+
+    media_lib_thread_handle_t thread = NULL;
+    if (media_lib_thread_create_from_scheduler(&thread, "img_gen", image_gen_thread, prompt) != 0) {
+        ESP_LOGE(TAG, "Failed to start image generation thread");
+        free(prompt);
+        set_function_output("Error: Failed to start image generation.");
+        return -1;
+    }
+
+    // Answer the tool call immediately so the model keeps talking while the image
+    // is fetched. The outcome arrives later as a system item via image_report(),
+    // so tell the model to expect that rather than to guess at timing.
+    set_function_output("Image generation started. Do not claim it is on screen yet - "
+                        "a system message will confirm when it is displayed or if it failed.");
     return 0;
 }
 
@@ -825,9 +882,21 @@ static int add_parent_attribute(cJSON *parent, attribute_t *attr)
     return 0;
 }
 
+// Persona lives on the session, not on a response. Putting it in
+// response.create.instructions made the model read it as a user request and
+// open with "Sure, ..." before the user had said anything.
+#define OPENAI_INSTRUCTIONS                                                        \
+    "You are a helpful voice assistant built into a small device. "                \
+    "You can show text on a "     \
+    "tiny display, and draw images on it. Keep answers short and easy to listen "  \
+    "to. Open the conversation with a brief greeting such as 'How can I help?' - " \
+    "the user has not said anything yet, so do not acknowledge or agree to "       \
+    "anything, and do not start with words like 'Sure' or 'Okay'."
+
 static int send_function_desc(void)
 {
-    if (classes == NULL || webrtc == NULL) {
+    // Sent even with no tools registered - this also carries the instructions
+    if (webrtc == NULL) {
         return 0;
     }
     cJSON *root = cJSON_CreateObject();
@@ -835,12 +904,13 @@ static int send_function_desc(void)
     cJSON *session = cJSON_CreateObject();
     cJSON_AddItemToObject(root, "session", session);
 
+    // GA session.update schema (verified against a working OpenAI Realtime WebRTC client):
+    // requires "type", and modalities moved from "modalities" to "output_modalities".
+    cJSON_AddStringToObject(session, "type", "realtime");
+    cJSON_AddStringToObject(session, "instructions", OPENAI_INSTRUCTIONS);
     cJSON *modalities = cJSON_CreateArray();
-    cJSON_AddItemToArray(modalities, cJSON_CreateString("text"));
     cJSON_AddItemToArray(modalities, cJSON_CreateString("audio"));
-
-    cJSON_AddItemToObject(session, "modalities", modalities);
-    cJSON_AddNullToObject(session, "input_audio_transcription");
+    cJSON_AddItemToObject(session, "output_modalities", modalities);
     cJSON *tools = cJSON_CreateArray();
     cJSON_AddItemToObject(session, "tools", tools);
 
@@ -1155,8 +1225,13 @@ static int webrtc_data_handler(esp_webrtc_custom_data_via_t via, uint8_t *data, 
             }
         }
         
+        else if (strcmp(type->valuestring, "response.created") == 0) {
+            response_active = true;
+        }
+
         // Handle response completion
         else if (strcmp(type->valuestring, "response.done") == 0) {
+            response_active = false;
             printf("🏁 Response completed\n");
             
             // Check for function calls in the response
@@ -1214,6 +1289,7 @@ static int webrtc_data_handler(esp_webrtc_custom_data_via_t via, uint8_t *data, 
         
         // Handle errors
         else if (strcmp(type->valuestring, "error") == 0) {
+            oled_display_status("ERR: API");
             const cJSON *error = cJSON_GetObjectItemCaseSensitive(root, "error");
             if (cJSON_IsObject(error)) {
                 const cJSON *message = cJSON_GetObjectItemCaseSensitive(error, "message");
@@ -1236,6 +1312,15 @@ static int webrtc_data_handler(esp_webrtc_custom_data_via_t via, uint8_t *data, 
         }
         else if (strcmp(type->valuestring, "input_audio_buffer.speech_stopped") == 0) {
             printf("🎙️  Speech stopped\n");
+        }
+
+        // Playback state drives the status line
+        else if (strcmp(type->valuestring, "output_audio_buffer.started") == 0) {
+            oled_display_status("Talking");
+        }
+        else if (strcmp(type->valuestring, "output_audio_buffer.stopped") == 0 ||
+                 strcmp(type->valuestring, "output_audio_buffer.cleared") == 0) {
+            oled_display_status("Ready");
         }
         
         // For debugging: show unknown message types
@@ -1263,10 +1348,9 @@ static int send_response(char *text)
     if (root) {
         cJSON_AddStringToObject(root, "type", "response.create");
         cJSON *response = cJSON_CreateObject();
-        cJSON *modalities = cJSON_CreateArray();
-        cJSON_AddItemToArray(modalities, cJSON_CreateString("text"));
-        cJSON_AddItemToArray(modalities, cJSON_CreateString("audio"));
-        cJSON_AddItemToObject(response, "modalities", modalities);
+        // GA field is "output_modalities", not "modalities"; omit it here and inherit the
+        // session's already-configured modality (set at client-secret creation time) rather
+        // than guess at a value.
         cJSON_AddStringToObject(response, "instructions", text);
         cJSON_AddItemToObject(root, "response", response);
     }
@@ -1324,9 +1408,79 @@ static int send_function_output(const char *call_id, const char *output)
     return 0;
 }
 
+// A tool answered its call immediately and finished later (image generation).
+// The outcome is added to the conversation as a durable system item, so the model
+// actually knows the work completed rather than only that it was started.
+static int image_report(const char *text)
+{
+    if (webrtc == NULL || text == NULL) {
+        return -1;
+    }
+
+    cJSON *root = cJSON_CreateObject();
+    if (root == NULL) {
+        return -1;
+    }
+    cJSON_AddStringToObject(root, "type", "conversation.item.create");
+    cJSON *item = cJSON_CreateObject();
+    cJSON_AddStringToObject(item, "type", "message");
+    cJSON_AddStringToObject(item, "role", "system");
+    cJSON *content = cJSON_CreateArray();
+    cJSON *part = cJSON_CreateObject();
+    cJSON_AddStringToObject(part, "type", "input_text");
+    cJSON_AddStringToObject(part, "text", text);
+    cJSON_AddItemToArray(content, part);
+    cJSON_AddItemToObject(item, "content", content);
+    cJSON_AddItemToObject(root, "item", item);
+
+    char *send_text = cJSON_PrintUnformatted(root);
+    if (send_text) {
+        printf("Reporting to model: %s\n", send_text);
+        esp_webrtc_send_custom_data(webrtc, ESP_WEBRTC_CUSTOM_DATA_VIA_DATA_CHANNEL,
+                                    (uint8_t *)send_text, strlen(send_text));
+        free(send_text);
+    }
+    cJSON_Delete(root);
+
+    // Only ask for a reply if the model is not already talking - requesting a
+    // response while one is running is an API error. Otherwise the item just sits
+    // in context and the model picks it up on the next turn.
+    if (!response_active) {
+        cJSON *response_root = cJSON_CreateObject();
+        if (response_root) {
+            cJSON_AddStringToObject(response_root, "type", "response.create");
+            char *response_text = cJSON_PrintUnformatted(response_root);
+            if (response_text) {
+                esp_webrtc_send_custom_data(webrtc, ESP_WEBRTC_CUSTOM_DATA_VIA_DATA_CHANNEL,
+                                            (uint8_t *)response_text, strlen(response_text));
+                free(response_text);
+            }
+            cJSON_Delete(response_root);
+        }
+    }
+    return 0;
+}
+
 static int webrtc_event_handler(esp_webrtc_event_t *event, void *ctx)
 {
     printf("====================Event %d======================\n", event->type);
+    switch (event->type) {
+        case ESP_WEBRTC_EVENT_CONNECTED:
+            oled_display_status("Peer OK");
+            break;
+        case ESP_WEBRTC_EVENT_CONNECT_FAILED:
+            oled_display_status("ERR: Peer");
+            break;
+        case ESP_WEBRTC_EVENT_DISCONNECTED:
+            oled_display_status("Disconnected");
+            break;
+        case ESP_WEBRTC_EVENT_DATA_CHANNEL_DISCONNECTED:
+        case ESP_WEBRTC_EVENT_DATA_CHANNEL_CLOSED:
+            oled_display_status("Chan closed");
+            break;
+        default:
+            break;
+    }
     if (event->type == ESP_WEBRTC_EVENT_DATA_CHANNEL_CONNECTED) {
         // As ESP32 act as SCTP server, it does not create data channel automatically
         // Here manually create one data channel
@@ -1338,8 +1492,13 @@ static int webrtc_event_handler(esp_webrtc_event_t *event, void *ctx)
         esp_peer_create_data_channel(peer_handle, &cfg);
     }
     if (event->type == ESP_WEBRTC_EVENT_DATA_CHANNEL_OPENED) {
-        send_response("You are helpful and have some tools installed. In the tools you have the ability to control a light bulb and change speaker volume. Say 'How can I help?");
+        oled_display_status("Ready");
+        // Order matters: configure the session (instructions + tools) first, then
+        // give the model a throwaway turn to answer, then ask for the response.
+        // A bare response.create is what makes it greet instead of "acknowledge".
         send_function_desc();
+        openai_send_text("...");
+        openai_trigger_response();
     }
     return 0;
 }
@@ -1402,6 +1561,52 @@ int openai_trigger_response(void)
     return 0;
 }
 
+#if PTT_MODE_ON
+// Send a bare {"type": "..."} client event over the data channel
+static int send_bare_event(const char *type)
+{
+    if (webrtc == NULL) {
+        return -1;
+    }
+    cJSON *root = cJSON_CreateObject();
+    if (root == NULL) {
+        return -1;
+    }
+    cJSON_AddStringToObject(root, "type", type);
+    char *send_text = cJSON_PrintUnformatted(root);
+    if (send_text) {
+        esp_webrtc_send_custom_data(webrtc, ESP_WEBRTC_CUSTOM_DATA_VIA_DATA_CHANNEL,
+                                    (uint8_t *)send_text, strlen(send_text));
+        free(send_text);
+    }
+    cJSON_Delete(root);
+    return 0;
+}
+
+int openai_ptt_press(void)
+{
+    // Talking again takes the screen back from any image on display
+    oled_display_release_image();
+    oled_display_status("Listening");
+    // Barge-in: drop stale input audio, and stop the model only if it is actually
+    // responding - cancelling with nothing in flight is an API error
+    send_bare_event("input_audio_buffer.clear");
+    if (response_active) {
+        response_active = false;
+        return send_bare_event("response.cancel");
+    }
+    return 0;
+}
+
+int openai_ptt_release(void)
+{
+    oled_display_status("Thinking");
+    // Commit the captured turn, then ask for the reply
+    send_bare_event("input_audio_buffer.commit");
+    return send_bare_event("response.create");
+}
+#endif
+
 int start_webrtc(void)
 {
     build_classes();
@@ -1445,6 +1650,7 @@ int start_webrtc(void)
     int ret = esp_webrtc_open(&cfg, &webrtc);
     if (ret != 0) {
         ESP_LOGE(TAG, "Fail to open webrtc");
+        oled_display_status("ERR: Open");
         return ret;
     }
     // Set media provider
@@ -1455,10 +1661,11 @@ int start_webrtc(void)
     // Set event handler
     esp_webrtc_set_event_handler(webrtc, webrtc_event_handler, NULL);
 
-    // Start webrtc
+    // Start webrtc - signaling runs inside, reporting its own stages
     ret = esp_webrtc_start(webrtc);
     if (ret != 0) {
         ESP_LOGE(TAG, "Fail to start webrtc");
+        oled_display_status("ERR: Start");
     }
     return ret;
 }

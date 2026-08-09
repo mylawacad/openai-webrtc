@@ -28,6 +28,7 @@
 #include "freertos/task.h"
 #include <math.h>
 #include "media_sys.h"
+#include "oled_display.h"
 
 static int start_chat(int argc, char **argv)
 {
@@ -200,6 +201,13 @@ static void thread_scheduler(const char *thread_name, media_lib_thread_cfg_t *th
     if (strcmp(thread_name, "start") == 0) {
         thread_cfg->stack_size = 6 * 1024;
     }
+    if (strcmp(thread_name, "img_gen") == 0) {
+        // HTTPS + TLS + JPEG decode. Core 0 and low priority so it never
+        // competes with the audio pipeline pinned to core 1.
+        thread_cfg->stack_size = 10 * 1024;
+        thread_cfg->priority = 5;
+        thread_cfg->core_id = 0;
+    }
     if (strcmp(thread_name, "rec2play") == 0) {
         thread_cfg->stack_size = 25 * 1024;  // Large stack for OPUS encoding
         thread_cfg->priority = 15;
@@ -249,8 +257,10 @@ static int network_event_handler(bool connected)
 
     // Run async so that not block wifi event callback
     if (connected) {
+        oled_display_status("Connecting");
         RUN_ASYNC(start, { start_webrtc(); });
     } else {
+        oled_display_status("No WiFi");
         RUN_ASYNC(stop, { stop_webrtc(); });
     }
     return 0;
@@ -293,9 +303,19 @@ void app_main(void)
     // Initialize App
     media_lib_add_default_adapter();
     media_lib_thread_set_schedule_cb(thread_scheduler);
+    // init_board() brings up the OLED itself, so status starts reporting after it
     init_board();
-    media_sys_buildup();
+
+    oled_display_status("Audio init");
+    if (media_sys_buildup() != 0) {
+        // Report it, but still bring up console and network so the failure is
+        // debuggable instead of leaving the device dark
+        oled_display_status("ERR: Audio");
+        ESP_LOGE("OPENAI_APP", "Media system buildup failed");
+    }
+    oled_display_status("Console init");
     init_console();
+    oled_display_status("WiFi...");
     network_init(WIFI_SSID, WIFI_PASSWORD, network_event_handler);
     while (1) {
         media_lib_thread_sleep(2000);

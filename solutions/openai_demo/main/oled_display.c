@@ -28,11 +28,55 @@ static const char *TAG = "OLED";
 #define LCD_CMD_BITS           8
 #define LCD_PARAM_BITS         8
 
+// Bottom line is reserved for the status indicator; content gets the rest.
+// unscii_8 is a 1bpp pixel font, so it stays sharp on this 1-bit panel.
+#define STATUS_FONT            (&lv_font_unscii_8)
+#define STATUS_H               10
+#define CONTENT_H              (LCD_V_RES - STATUS_H)
+
 // SH1107 buffer - vertical-byte format (each byte = 8 vertical pixels, LSB=top)
 static uint8_t oled_buffer[LCD_H_RES * LCD_V_RES / 8];
 static esp_lcd_panel_handle_t panel_handle = NULL;
 static lv_display_t *lvgl_disp = NULL;
 static bool oled_initialized = false;
+// Status line has two zones: conversation state (left) and background tool
+// activity (right). They are independent - the voice loop is always in exactly
+// one state, while zero or more tools run alongside it.
+// unscii_8 is monospace, so the layout is fixed arithmetic - no measuring.
+// 128px / 8px = 16 characters on the status line, split 9 + 7:
+//   state    9 chars - fits "Listening", the longest runtime state
+//   activity 7 chars - fits "Drawing", the longest tool name
+// With no tool running the state gets all 16 characters, so long boot
+// messages like "Console init" still fit.
+#define STATUS_CHAR_W          8
+#define ACTIVITY_CHARS         7
+#define ACTIVITY_ZONE_W        (ACTIVITY_CHARS * STATUS_CHAR_W)
+
+#define MAX_ACTIVITIES         4
+// Names longer than the zone are truncated on the way in, so nothing can clip
+#define ACTIVITY_NAME_MAX      (ACTIVITY_CHARS + 1)
+
+// Persistent labels: content is replaced freely, status must survive every update
+static lv_obj_t *content_label = NULL;
+static lv_obj_t *state_label = NULL;
+static lv_obj_t *activity_label = NULL;
+
+// The status text lives in these variables, not in the labels, so it can be
+// re-rendered after an image releases the screen
+static char state_text[20];
+static struct {
+    bool in_use;
+    char name[ACTIVITY_NAME_MAX];
+} activities[MAX_ACTIVITIES];
+
+// Images are blitted straight to the panel, but LVGL is in full-refresh mode for
+// monochrome, so any repaint would erase them. While an image is up, status
+// changes are recorded but not drawn.
+static bool image_showing = false;
+
+// Paints both status zones; caller must hold the LVGL lock
+static void render_status_locked(void);
+
 
 int oled_display_init(void)
 {
@@ -141,15 +185,41 @@ int oled_display_init(void)
     // Set screen background to black
     lv_obj_set_style_bg_color(screen, lv_color_black(), 0);
     
-    // Create a test label to verify display is working
-    lv_obj_t *label = lv_label_create(screen);
-    lv_label_set_text(label, "OLED Ready");
-    lv_obj_set_style_text_color(label, lv_color_white(), 0);
-    lv_obj_set_style_text_font(label, &lv_font_montserrat_14, 0);
-    lv_obj_set_width(label, LCD_H_RES);
-    lv_label_set_long_mode(label, LV_LABEL_LONG_WRAP);
-    lv_obj_set_pos(label, 0, 0);  // Top-left, same as oled_display_text()
-    
+    // Content label - upper area, replaced by oled_display_text()
+    content_label = lv_label_create(screen);
+    lv_label_set_text(content_label, "");
+    lv_obj_set_style_text_color(content_label, lv_color_white(), 0);
+    lv_obj_set_style_text_font(content_label, &lv_font_montserrat_14, 0);
+    lv_obj_set_width(content_label, LCD_H_RES);
+    lv_label_set_long_mode(content_label, LV_LABEL_LONG_WRAP);
+    lv_obj_set_pos(content_label, 0, 0);
+
+    // Status line, left zone - conversation state
+    snprintf(state_text, sizeof(state_text), "Booting");
+    state_label = lv_label_create(screen);
+    lv_label_set_text(state_label, state_text);
+    lv_obj_set_style_text_color(state_label, lv_color_white(), 0);
+    lv_obj_set_style_text_font(state_label, STATUS_FONT, 0);
+    lv_obj_set_style_bg_color(state_label, lv_color_black(), 0);
+    lv_obj_set_style_bg_opa(state_label, LV_OPA_COVER, 0);
+    lv_obj_set_size(state_label, LCD_H_RES, STATUS_H);
+    lv_label_set_long_mode(state_label, LV_LABEL_LONG_CLIP);
+    lv_obj_set_pos(state_label, 0, CONTENT_H);
+
+    // Status line, right zone - active background tools
+    activity_label = lv_label_create(screen);
+    lv_label_set_text(activity_label, "");
+    lv_obj_set_style_text_color(activity_label, lv_color_white(), 0);
+    lv_obj_set_style_text_font(activity_label, STATUS_FONT, 0);
+    lv_obj_set_style_bg_color(activity_label, lv_color_black(), 0);
+    lv_obj_set_style_bg_opa(activity_label, LV_OPA_COVER, 0);
+    lv_obj_set_style_text_align(activity_label, LV_TEXT_ALIGN_RIGHT, 0);
+    lv_label_set_long_mode(activity_label, LV_LABEL_LONG_CLIP);
+    // Fixed zone; render_status_locked() only shows or hides it
+    lv_obj_set_size(activity_label, ACTIVITY_ZONE_W, STATUS_H);
+    lv_obj_set_pos(activity_label, LCD_H_RES - ACTIVITY_ZONE_W, CONTENT_H);
+    lv_obj_add_flag(activity_label, LV_OBJ_FLAG_HIDDEN);
+
     // Force immediate refresh
     lv_refr_now(lvgl_disp);
     
@@ -178,37 +248,142 @@ int oled_display_text(const char *text, int x, int y)
     
     ESP_LOGI(TAG, "Displaying text at (%d,%d): %s", x, y, text);
     
+    // Showing text takes the panel back from any image
+    image_showing = false;
+
     // Lock LVGL for thread safety
     lvgl_port_lock(0);
-    
-    // Clear previous content
-    lv_obj_t *screen = lv_screen_active();
-    lv_obj_clean(screen);
-    lv_obj_set_style_bg_color(screen, lv_color_black(), 0);
-    
-    // Create label with text
-    lv_obj_t *label = lv_label_create(screen);
-    lv_label_set_text(label, text);
-    lv_obj_set_style_text_color(label, lv_color_white(), 0);
-    
-    // Use default small font (unixsum 8px built-in for monochrome)
-    // Montserrat 14 is the smallest standard font available
-    lv_obj_set_style_text_font(label, &lv_font_montserrat_14, 0);
-    
-    // Enable text wrapping to fit display width
-    lv_obj_set_width(label, LCD_H_RES - x);  // Set width from x position to edge
-    lv_label_set_long_mode(label, LV_LABEL_LONG_WRAP);
-    
-    // Position the label
-    lv_obj_set_pos(label, x, y);
-    
+
+    // Repaint the status from whatever changed while the image was up
+    render_status_locked();
+
+    // Update the persistent content label - the status line must not be destroyed,
+    // so the screen is never cleaned here
+    lv_label_set_text(content_label, text);
+    lv_obj_set_width(content_label, LCD_H_RES - x);
+    lv_obj_set_pos(content_label, x, y);
+
     // Force immediate refresh
     lv_refr_now(lvgl_disp);
-    
+
     // Unlock LVGL
     lvgl_port_unlock();
     
     ESP_LOGI(TAG, "Text displayed successfully");
+    return 0;
+}
+
+// Paint both zones from the stored state. Caller must hold the LVGL lock.
+static void render_status_locked(void)
+{
+    int count = 0;
+    const char *first = NULL;
+    for (int i = 0; i < MAX_ACTIVITIES; i++) {
+        if (activities[i].in_use) {
+            if (first == NULL) {
+                first = activities[i].name;
+            }
+            count++;
+        }
+    }
+
+    // One tool gets named; several collapse to a single word so the zone is
+    // always at most ACTIVITY_CHARS wide
+    if (count == 1) {
+        lv_label_set_text(activity_label, first);
+    } else if (count > 1) {
+        lv_label_set_text(activity_label, "Tools");
+    }
+
+    if (count) {
+        lv_obj_remove_flag(activity_label, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_set_width(state_label, LCD_H_RES - ACTIVITY_ZONE_W);
+    } else {
+        // Hidden rather than empty: its opaque background would otherwise cover
+        // the right end of a full-width state message
+        lv_obj_add_flag(activity_label, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_set_width(state_label, LCD_H_RES);
+    }
+
+    lv_label_set_text(state_label, state_text);
+}
+
+// Redraw unless an image owns the panel, in which case the change is kept in the
+// state variables and painted when the image is released
+static int refresh_status(void)
+{
+    if (image_showing) {
+        return 0;
+    }
+    // Bounded lock and no forced redraw: callers must not block (e.g. the WiFi
+    // event callback). The LVGL port task paints it shortly after.
+    if (!lvgl_port_lock(50)) {
+        ESP_LOGW(TAG, "Status update skipped, LVGL busy");
+        return -1;
+    }
+    render_status_locked();
+    lvgl_port_unlock();
+    return 0;
+}
+
+int oled_display_status(const char *status)
+{
+    if (!oled_initialized || !state_label || !status) {
+        return -1;
+    }
+    snprintf(state_text, sizeof(state_text), "%s", status);
+    return refresh_status();
+}
+
+int oled_activity_begin(const char *name)
+{
+    if (!oled_initialized || !name) {
+        return -1;
+    }
+    int id = -1;
+    for (int i = 0; i < MAX_ACTIVITIES; i++) {
+        if (!activities[i].in_use) {
+            id = i;
+            break;
+        }
+    }
+    if (id < 0) {
+        ESP_LOGW(TAG, "No free activity slot for '%s'", name);
+        return -1;
+    }
+    activities[id].in_use = true;
+    snprintf(activities[id].name, sizeof(activities[id].name), "%s", name);
+    refresh_status();
+    return id;
+}
+
+void oled_activity_end(int id)
+{
+    if (id < 0 || id >= MAX_ACTIVITIES) {
+        return;
+    }
+    activities[id].in_use = false;
+    refresh_status();
+}
+
+int oled_display_release_image(void)
+{
+    if (!oled_initialized || !state_label) {
+        return -1;
+    }
+    if (!image_showing) {
+        return 0;
+    }
+    image_showing = false;
+
+    if (!lvgl_port_lock(50)) {
+        return -1;
+    }
+    render_status_locked();
+    // Hand the panel back to LVGL - repaint everything over the image
+    lv_obj_invalidate(lv_screen_active());
+    lv_refr_now(lvgl_disp);
+    lvgl_port_unlock();
     return 0;
 }
 
@@ -264,6 +439,7 @@ int oled_display_image_base64(const char *base64_str)
     ESP_ERROR_CHECK(esp_lcd_panel_draw_bitmap(panel_handle, 0, 0, LCD_H_RES, LCD_V_RES, oled_buffer));
     
     free(bitmap);
+    image_showing = true;
     ESP_LOGI(TAG, "✓ Image displayed");
     return 0;
 }
@@ -294,7 +470,8 @@ int oled_display_image(const uint8_t *bitmap, size_t size)
         ESP_LOGE(TAG, "Display draw failed with error: %d (0x%x)", ret, ret);
         return -5;
     }
-    
+
+    image_showing = true;
     ESP_LOGI(TAG, "✓ Image displayed successfully");
     return 0;
 }

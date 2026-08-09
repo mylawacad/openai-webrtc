@@ -59,8 +59,57 @@ int oled_display_image_base64(const char *base64_str);
 int oled_display_image(const uint8_t *bitmap, size_t size);
 
 /**
+ * @brief Set the status text on the reserved bottom line
+ *
+ * @note Survives oled_display_text() and image updates. Keep it to one or two
+ *       short words, e.g. "Ready", "Listening", "Thinking", "Talking".
+ *
+ * @param status Short status string
+ *
+ * @return
+ *      - 0 on success
+ *      - -1 on failure
+ */
+int oled_display_status(const char *status);
+
+/**
+ * @brief Mark a background tool as running (right zone of the status line)
+ *
+ * @note Independent of oled_display_status(), which owns the conversation state
+ *       on the left. Keep names short (<=9 chars) - e.g. "Draw", "Print", "TV".
+ *       With several running, the line shows "Draw+2".
+ *
+ * @param name Short tool name
+ *
+ * @return
+ *      - >=0 activity id, pass to oled_activity_end()
+ *      - -1 on failure or when no slot is free
+ */
+int oled_activity_begin(const char *name);
+
+/**
+ * @brief Mark a background tool as finished
+ *
+ * @param id Activity id from oled_activity_begin()
+ */
+void oled_activity_end(int id);
+
+/**
+ * @brief Release a displayed image and hand the screen back to LVGL
+ *
+ * @note While an image is shown, status updates are held back (repainting would
+ *       erase the image). Call this to restore the normal text + status view;
+ *       the most recent held status is applied.
+ *
+ * @return
+ *      - 0 on success
+ *      - -1 on failure
+ */
+int oled_display_release_image(void);
+
+/**
  * @brief Clear OLED display
- * 
+ *
  * @return
  *      - 0 on success
  *      - -1 on failure

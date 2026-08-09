@@ -67,6 +67,7 @@ void init_board(void)
     // Initialize OLED display
     if (oled_display_init() == 0) {
         ESP_LOGI(TAG, "OLED SH110X display initialized");
+        oled_display_status("Board OK");
     } else {
         ESP_LOGW(TAG, "OLED display initialization failed (continuing without display)");
     }

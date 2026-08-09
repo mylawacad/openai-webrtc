@@ -624,6 +624,27 @@ static int init_i2s_for_sph0645(void)
     return 0;
 }
 
+#if PTT_MODE_ON
+// Poll the button off the audio path: the I2S read/write callbacks must not block
+// on data-channel sends. Edges become OpenAI turn boundaries.
+static void ptt_edge_task(void *arg)
+{
+    bool last_pressed = false;
+    while (1) {
+        bool pressed = read_ptt_button_state();
+        if (pressed != last_pressed) {
+            last_pressed = pressed;
+            if (pressed) {
+                openai_ptt_press();
+            } else {
+                openai_ptt_release();
+            }
+        }
+        vTaskDelay(pdMS_TO_TICKS(20));
+    }
+}
+#endif
+
 int init_ptt_button(void)
 {
     if (PTT_MODE_ON) {
@@ -646,6 +667,9 @@ int init_ptt_button(void)
         
         ESP_LOGI(TAG, "✅ PTT button initialized successfully");
         ESP_LOGI(TAG, "📖 PTT Mode: Press and hold button to talk, release to listen");
+#if PTT_MODE_ON
+        xTaskCreate(ptt_edge_task, "ptt_edge", 4096, NULL, 5, NULL);
+#endif
     } else {
         ESP_LOGI(TAG, "PTT mode disabled in settings");
     }

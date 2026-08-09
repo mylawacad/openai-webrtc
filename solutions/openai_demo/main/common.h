@@ -27,7 +27,7 @@ void init_board(void);
 /**
  * @brief  OpenAI signaling configuration
  *
- * @note   Details see: https://platform.openai.com/docs/api-reference/realtime-sessions/create#realtime-sessions-create-voice
+ * @note   Details see: https://platform.openai.com/docs/guides/realtime-webrtc
  */
 typedef struct {
    char *token; /*!< OpenAI token */
@@ -71,6 +71,30 @@ int openai_send_text(char *text);
  *      - Others  Fail to trigger response
  */
 int openai_trigger_response(void);
+
+#if PTT_MODE_ON
+/**
+ * @brief  Notify OpenAI that the PTT button was pressed
+ *
+ * @note   Clears buffered input audio and cancels any in-progress response
+ *
+ * @return
+ *      - 0       On success
+ *      - Others  Fail to send
+ */
+int openai_ptt_press(void);
+
+/**
+ * @brief  Notify OpenAI that the PTT button was released
+ *
+ * @note   Commits the captured audio as a turn and triggers a response
+ *
+ * @return
+ *      - 0       On success
+ *      - Others  Fail to send
+ */
+int openai_ptt_release(void);
+#endif
 
 /**
  * @brief  Query WebRTC status

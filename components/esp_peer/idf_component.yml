@@ -1,14 +1,16 @@
-description: Espressif PeerConnection Library
-version: 1.2.2
-url: "https://github.com/espressif/esp-webrtc-solution/tree/main/components/esp_peer"
-documentation: "https://github.com/espressif/esp-webrtc-solution/tree/main/components/esp_peer/README.md"
-issues: "https://github.com/espressif/esp-webrtc-solution/issues"
-
-tags:
-   - "WebRTC"
-   - "PeerConnection"
-   - "ICE"
-   - "P2P"
-
 dependencies:
-  espressif/esp_libsrtp: "^1.0.0"
+  espressif/esp_libsrtp: ^1.0.0
+description: Espressif PeerConnection Library
+documentation: https://github.com/espressif/esp-webrtc-solution/tree/main/components/esp_peer/README.md
+issues: https://github.com/espressif/esp-webrtc-solution/issues
+repository: git://github.com/espressif/esp-webrtc-solution.git
+repository_info:
+  commit_sha: c3c39c9dc00e7487881fe4c17391dfaceaf6c6cf
+  path: ./components/esp_peer
+tags:
+- WebRTC
+- PeerConnection
+- ICE
+- P2P
+url: https://github.com/espressif/esp-webrtc-solution/tree/main/components/esp_peer
+version: 1.5.3

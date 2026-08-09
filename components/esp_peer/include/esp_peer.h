@@ -17,18 +17,23 @@ extern "C" {
  * @brief  Peer state
  */
 typedef enum {
-    ESP_PEER_STATE_CLOSED                    = 0,  /*!< Closed */
-    ESP_PEER_STATE_DISCONNECTED              = 1,  /*!< Disconnected */
-    ESP_PEER_STATE_NEW_CONNECTION            = 2,  /*!< New connection coming */
-    ESP_PEER_STATE_PAIRING                   = 3,  /*!< Under candidate pairing */
-    ESP_PEER_STATE_PAIRED                    = 4,  /*!< Candidate pairing success */
-    ESP_PEER_STATE_CONNECTING                = 5,  /*!< Building connection with peer */
-    ESP_PEER_STATE_CONNECTED                 = 6,  /*!< Connected with peer */
-    ESP_PEER_STATE_CONNECT_FAILED            = 7,  /*!< Connect failed */
-    ESP_PEER_STATE_DATA_CHANNEL_CONNECTED    = 8,  /*!< Data channel is connected */
-    ESP_PEER_STATE_DATA_CHANNEL_OPENED       = 9,  /*!< Data channel is opened */
-    ESP_PEER_STATE_DATA_CHANNEL_CLOSED       = 10, /*!< Data channel is closed */
-    ESP_PEER_STATE_DATA_CHANNEL_DISCONNECTED = 11, /*!< Data channel is disconnected */
+    ESP_PEER_STATE_CLOSED                     = 0,  /*!< Closed */
+    ESP_PEER_STATE_DISCONNECTED               = 1,  /*!< Disconnected */
+    ESP_PEER_STATE_NEW_CONNECTION             = 2,  /*!< New connection coming */
+    ESP_PEER_STATE_CANDIDATE_GATHERING        = 3,  /*!< Starting to get candidates */
+    ESP_PEER_STATE_PAIRING                    = 4,  /*!< Under candidate pairing */
+    ESP_PEER_STATE_PAIRED                     = 5,  /*!< Candidate pairing success */
+    ESP_PEER_STATE_CONNECTING                 = 6,  /*!< Building connection with peer */
+    ESP_PEER_STATE_CONNECTED                  = 7,  /*!< Connected with peer */
+    ESP_PEER_STATE_CONNECT_FAILED             = 8,  /*!< Connect failed */
+    ESP_PEER_STATE_DATA_CHANNEL_CONNECTED     = 9,  /*!< Data channel is connected */
+    ESP_PEER_STATE_DATA_CHANNEL_OPENED        = 10, /*!< Data channel is opened */
+    ESP_PEER_STATE_DATA_CHANNEL_CLOSED        = 11, /*!< Data channel is closed */
+    ESP_PEER_STATE_DATA_CHANNEL_DISCONNECTED  = 12, /*!< Data channel is disconnected */
+    ESP_PEER_STATE_REMOTE_AUDIO_TRACK_ADDED   = 13, /*!< Remote audio track is added */
+    ESP_PEER_STATE_REMOTE_AUDIO_TRACK_REMOVED = 14, /*!< Remote audio track is removed */
+    ESP_PEER_STATE_REMOTE_VIDEO_TRACK_ADDED   = 15, /*!< Remote video track is added */
+    ESP_PEER_STATE_REMOTE_VIDEO_TRACK_REMOVED = 16, /*!< Remote video track is removed */
 } esp_peer_state_t;
 
 /**
@@ -171,6 +176,14 @@ typedef struct {
     const char *label;      /*!< Data channel label */
     uint16_t    stream_id;  /*!< Chunk stream id for this channel */
 } esp_peer_data_channel_info_t;
+
+/**
+ * @brief  Peer RTP transform role
+ */
+typedef enum {
+    ESP_PEER_RTP_TRANSFORM_ROLE_SENDER   = 0,  /*!< RTP transformer for sender */
+    ESP_PEER_RTP_TRANSFORM_ROLE_RECEIVER = 1,  /*!< RTP transformer for receiver */
+} esp_peer_rtp_transform_role_t;
 
 /**
  * @brief  Peer handle
@@ -377,6 +390,21 @@ typedef struct {
      * @return             Status code indicating success or failure.
      */
     int (*close)(esp_peer_handle_t peer);
+
+    /**
+     * @brief  Set RTP transformer for peer
+     *
+     * @param[in]  handle        Peer handle
+     * @param[in]  role          RTP transform role
+     * @param[in]  transform_cb  Transform callback
+     * @param[in]  ctx           Callback context
+     *
+     * @return
+     *       - 0      On success
+     *       - Others Failed to set
+     */
+    int (*set_rtp_transformer)(esp_peer_handle_t handle, esp_peer_rtp_transform_role_t role,
+                               esp_peer_rtp_transform_cb_t *transform_cb, void *ctx);
 } esp_peer_ops_t;
 
 /**
@@ -453,6 +481,21 @@ int esp_peer_close_data_channel(esp_peer_handle_t peer, const char *label);
  *       - ESP_PEER_ERR_NOT_SUPPORT  Not support
  */
 int esp_peer_update_ice_info(esp_peer_handle_t peer, esp_peer_role_t role, esp_peer_ice_server_cfg_t* server, int server_num);
+
+/**
+ * @brief  Set RTP transformer for peer
+ *
+ * @param[in]  handle        Peer handle
+ * @param[in]  role          RTP transform role
+ * @param[in]  transform_cb  Transform callback (set to NULL to disable transformer)
+ * @param[in]  ctx           Callback context
+ *
+ * @return
+ *       - 0      On success
+ *       - Others Failed to get encoded size
+ */
+int esp_peer_set_rtp_transformer(esp_peer_handle_t handle, esp_peer_rtp_transform_role_t role,
+                                 esp_peer_rtp_transform_cb_t *transform_cb, void *ctx);
 
 /**
  * @brief  Send message to peer
@@ -554,6 +597,21 @@ int esp_peer_disconnect(esp_peer_handle_t peer);
 int esp_peer_query(esp_peer_handle_t peer);
 
 /**
+ * @brief  Get paired remote address after connectivity check success
+ *
+ * @note  This API current only supported by peer_default
+ *        Need to call if after `ESP_PEER_STATE_PAIRED` received
+ *
+ * @param[in]  peer  Peer handle
+ *
+ * @return
+ *       - ESP_PEER_ERR_NONE         Open peer connection success
+ *       - ESP_PEER_ERR_INVALID_ARG  Invalid argument
+ *       - ESP_PEER_ERR_WRONG_STATE  Not paired yet
+ */
+int esp_peer_get_paired_addr(esp_peer_handle_t handle, esp_peer_addr_t *addr);
+
+/**
  * @brief  Close peer connection
  *
  * @note  Close peer connection will do `esp_peer_disconnect` firstly then release all resource occupied by peer realization.
@@ -566,6 +624,25 @@ int esp_peer_query(esp_peer_handle_t peer);
  *       - ESP_PEER_ERR_NOT_SUPPORT  Not support
  */
 int esp_peer_close(esp_peer_handle_t peer);
+
+/**
+ * @brief  Pre-generates cryptographic materials for DTLS handshake to optimize connection establishment
+ *
+ * @note  This function generates and caches X.509 certificates and associated private keys
+ *          that will be used for subsequent DTLS handshakes. Pre-generation is recommended
+ *          because:
+ *          - Cryptographic operations during runtime can significantly delay connection establishment
+ *          - Certificate generation is computationally intensive
+ *          - Reusing pre-generated materials maintains security while improving performance
+ *       Important considerations:
+ *       - Generated materials are stored in internal memory and persist until reset
+ *       - Each call overwrites any previously generated materials
+ *
+ * @return
+ *       - ESP_PEER_ERR_NONE  On success
+ *       - Others             Failed to generate
+ */
+int esp_peer_pre_generate_cert(void);
 
 #ifdef __cplusplus
 }
