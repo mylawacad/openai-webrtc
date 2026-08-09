@@ -1,407 +1,334 @@
-# Voice-controlled Google TV — design proposal
+# Voice-controlled Google TV — design, verified against real hardware
 
-Scope, fixed: **Android TV Remote protocol v2** to the TVs, **OpenAI Realtime** for the
-conversation, **ESP32-S3 + OLED + one PTT button** as the device. No Home Assistant, no Cast, no
-Matter, no bridge server.
+Scope: **Android TV Remote protocol v2** to the TVs, **OpenAI Realtime** for conversation,
+**ESP32-S3 + OLED + one PTT button** as the device. Approved cartoons only, no YouTube.
 
-The list of allowed shows is managed **by voice, by name** — never by editing C arrays or URLs.
+Everything below marked ✅/❌ was measured on a **Chromecast with Google TV**
+(`sw 6.9.906821247`, `192.168.0.187`) on 2026-08-08, not inferred from documentation.
 
 ---
 
-## Part 1 — The interaction design
+## 1. The two proven recipes
 
-### 1.1 The one rule
+Both end in the show actually playing. Both were run end to end and confirmed on screen.
 
-> **A child never navigates, and never hears "no" without an alternative.
-> A parent never edits a file.**
-
-Everything below follows from that. If a flow makes a five-year-old wait, choose, or read, it's
-wrong. If it makes an adult remember an ID, it's wrong.
-
-### 1.2 Three things anyone can say
-
-| Intent | Said as | Who |
-|---|---|---|
-| Play | *"Put on Bluey"* | anyone |
-| Ask | *"What can I watch?"* / *"something with dinosaurs"* | child |
-| Change the list | *"Add PAW Patrol"* / *"Remove Peppa"* | parent, gated |
-
-Three verbs. That's the whole surface. Everything else is conversation the model handles on its own.
-
-### 1.3 Flow A — an approved show (the 95% case)
+### Recipe A — deep link (deterministic, 1 press)
 
 ```
-Kid   (holds button)  "Put on Bluey"
-OLED                   Bluey                      status: → Living rm
-Bot                    "Bluey, coming up!"
-TV                     Disney+ opens on Bluey
+KEYCODE_HOME
+  ↓  wait 5 s
+launch  https://www.disneyplus.com/browse/entity-<uuid>
+  ↓  wait 12 s          → Disney+ opens on the title page, "Continue" focused
+KEYCODE_DPAD_CENTER
+  ↓                      → PLAYING
 ```
 
-**This path must never ask for confirmation.** Not "are you sure?", not "which TV?", not "which
-episode?". One utterance, ~2 seconds, done. The moment it needs a second turn, it's worse than the
-remote it replaces and the child goes back to the remote.
-
-Two mechanisms keep it fast — both detailed in §2.4:
-- **Optimistic ack**: `play_show` returns in <50 ms and the launch happens on a worker thread, so
-  the model starts speaking immediately instead of after the TLS handshake.
-- **Pre-warm on button press**: the PTT press is a 1–2 s early warning. Open the TLS session to the
-  default TV the moment the button goes down, while the child is still talking.
-
-### 1.4 Flow B — not on the list
+### Recipe B — Assistant voice (no IDs at all, 2 presses)
 
 ```
-Kid    "Put on PAW Patrol"
-OLED    Not on list:              status: Ask a grown-up
-        PAW Patrol
-Bot    "PAW Patrol isn't on your list. You've got Bluey, Octonauts and Dino Ranch —
-        want one of those? Or I can ask a grown-up about PAW Patrol."
-Kid    "Ask a grown-up"
-OLED    Asked for:                status: Saved
-        PAW Patrol
-Bot    "Okay, I'll tell them."
+KEYCODE_HOME
+  ↓  wait 8 s
+start_voice()  → stream 8 kHz PCM: "play Mickey Mouse Clubhouse on Disney Plus"
+  ↓  wait 14 s          → Google TV's own entity page, "Watch on Disney+" focused
+KEYCODE_DPAD_CENTER
+  ↓  wait 10 s          → Disney+ title page, "Play" focused
+KEYCODE_DPAD_CENTER
+  ↓                      → PLAYING
 ```
 
-The refusal is never bare. It always carries **alternatives from the approved list** and **a path
-forward**. The child's "no" becomes a request in a queue that a parent clears later (§1.7), so
-being told no still feels like progress.
+**The single most important implementation detail: both recipes must run inside ONE
+connection.** Early attempts failed purely because each step used a fresh connection and the
+TV had drifted back to the launcher by the time the keypress arrived. The keypress was landing
+on the home screen.
 
-Picking the alternatives is where the model earns its place: *"you asked for puppies — Bluey is a
-dog, want that?"* That is pure world knowledge, no lookup, no API, no latency.
+### Which to use
 
-### 1.5 Flow C — a vague request
+Recipe B is the product default — it needs **only the show's name**, works identically across
+Netflix / Disney+ / Prime / Hulu, and pinning `"on <service>"` in the phrase both selects the
+provider and keeps Assistant away from YouTube.
 
-```
-Kid    "I want something with dinosaurs"
-Bot    "You've got Dino Ranch! Want that one?"
-Kid    "Yeah"
-```
+Recipe A is faster and fully deterministic (no Assistant in the loop), so use it whenever the
+entity URL is known. Treat the URL as a **cache populated when a parent adds a show**, never as
+something a human maintains.
 
-Zero tool calls until the final `play_show`. The model already has the approved list in context and
-already knows what the shows are about. Don't build a genre index — it exists in the model.
+---
 
-### 1.6 Flow D — YouTube
+## 2. What was measured
 
-```
-Kid    "Put on YouTube"
-Bot    "YouTube isn't on this TV. But Bluey is — want that?"
-```
+### Works ✅
 
-Nothing to enforce at runtime. YouTube is absent from the app whitelist, which is compiled in and
-not reachable by any voice command (§3.2). The model can't emit it because it isn't in the enum.
-
-### 1.7 Flow E — a parent changes the list
-
-The interesting one, because it must be *convenient enough to actually use* and *loud enough to
-never be covert*.
-
-```
-Parent  "Add PAW Patrol"
-Bot     "That needs the grown-up word."
-Parent  "<passphrase>"
-OLED     PARENT MODE               status: 60s          ♪ chime
-Bot     "Grown-up mode. PAW Patrol — I think that's on Prime Video. Add it?"
-Parent  "Yes"
-OLED     Added:                    status: Parent 48s
-         PAW Patrol
-Bot     "Added. Anything else?"
-Parent  "Also add Octonauts, and take off Peppa Pig"
-Bot     "Octonauts added, Peppa Pig removed. Anything else?"
-Parent  "That's it"
-OLED     (clears)                  status: Ready
-```
-
-Design decisions in there, each load-bearing:
-
-- **The parent says a name, not a link.** The model proposes the service from its own knowledge and
-  the parent corrects it if wrong (*"no, we have it on Netflix"*). One confirmation, no research.
-- **Parent mode stays open ~60 s and batches.** Parents don't add one show, they sit down and fix
-  the whole list. Re-authenticating per item would make it unusable.
-- **It is impossible to do quietly.** OLED banner for the full duration, an audible chime on entry,
-  and the assistant says it out loud. Whatever else is true of the passphrase, a child cannot use
-  it while an adult is in the room without being noticed.
-- **Every change is spoken back.** No silent writes.
-
-### 1.8 Flow F — the request queue
-
-```
-Parent  "What have the kids been asking for?"
-Bot     "PAW Patrol twice, and Gigantosaurus once."
-Parent  "Add both"           →  passphrase  →  confirm  →  done
-```
-
-Read-only, so no gate. This closes the loop from §1.4 and is the reason the child's refusal is
-tolerable.
-
-### 1.9 The passphrase: a speed bump, not a lock
-
-**A word spoken aloud in a room with children is compromised the first time it is used.** They
-repeat everything and they are motivated. Any design that depends on the word staying secret is
-already broken. So bound the damage instead:
-
-| Guarantee | How |
+| | Detail |
 |---|---|
-| A leaked word can't reach YouTube or any other app | The four allowed apps are compiled in. No voice command changes them, in parent mode or out. |
-| A leaked word can't be used covertly | OLED banner + chime + spoken confirmation, for the whole 60 s. |
-| Any change is reversible | Every add/remove is journaled to NVS. *"Undo the last change"* always works; *"what changed this week?"* is answerable. |
-| The word is cheap to rotate | *"Change the grown-up word to ..."* — in parent mode. Rotate whenever it leaks. |
+| Pairing off-device | 6-char hex code (**not** 6 digits) shown on TV; cert reusable, same cert pairs with both TVs |
+| `async_get_name_and_mac` | requires auth — returns `Chromecast` / `DC:E5:5B:9F:E8:AB` |
+| App launch by https link | Netflix, Disney+, Hulu, Prime all opened |
+| Key injection | `HOME`, `DPAD_CENTER` all confirmed working |
+| Voice channel | `start_voice()` → session id, 8 kHz PCM accepted, Assistant understood synthesized speech |
+| Title deep link | with the **correct** URL form — opens the right title page |
+| State readback | `is_on`, `current_app`, `device_info` all reported |
 
-Worst realistic case: a child adds a cartoon. That is recoverable and visible, not catastrophic.
-That is the right security posture for this device — **fail safe, not fail secret.**
+### Doesn't work ❌
 
-Optional hardening if wanted: require the PTT button held 3 s *as well as* the phrase. A child can
-do that too, so it only prevents casual triggering. Worth offering, not worth requiring.
+| | Detail |
+|---|---|
+| Disney+ search links | `/search` opens, but **`?q=` is dropped** — empty search box |
+| Netflix search links | `https://netflix.com/search…` rejected outright (no-op) |
+| `send_text` / IME | Disney+ never opens an IME session — `ime_counter`/`field_counter` stayed **0** through 10 s of polling. Typing wrote junk (a stray `a`) against counter 0 |
+| Keycode typing into app search | Disney+ search is an on-screen letter grid, not a text field — nothing landed |
+| `intent://…#Intent;…` | no-op. No `GLOBAL_SEARCH`, no `ASSIST` |
+| `android-app://{pkg}/{scheme}/{path}` | **no-op** — despite being Google's documented Media Actions format |
+| `?autoplay=true` | **no-op** on Disney+ — documented, but the app ignores it |
+| Volume via protocol | reports `level 0 / max 0` → volume rides CEC, not this protocol |
+| `com.amazon.amazonvideo.livingroom` | bounced to Play Store; the Prime **https** link opened the app fine |
 
-### 1.10 What the OLED says, at all times
+### The error-41 red herring
 
-128×64: content is ~3 lines × 16 chars, status strip ~14 chars, clipped. That's the budget.
+`https://www.disneyplus.com/series/bluey/7EPWKMkKuJZE` returned **Disney+ error 41**
+(rights/availability). That was a stale URL *format*, not a rights problem. The current form is:
 
-| State | Content | Status |
-|---|---|---|
-| Idle | — | `Ready` |
-| Listening / thinking / talking | — | existing behaviour |
-| Playing | `Bluey` / `Disney+` | `→ Living rm` |
-| Not on list | `Not on list:` / `PAW Patrol` | `Ask a grown-up` |
-| Request saved | `Asked for:` / `PAW Patrol` | `Saved` |
-| Parent mode | `PARENT MODE` | `60s` counting down |
-| Changed | `Added:` / `PAW Patrol` | `Parent 48s` |
-| TV unreachable | `TV not` / `answering` | `Error` |
+```
+https://www.disneyplus.com/browse/entity-<uuid>
+```
 
-Deliberately **not** on the OLED: the list of shows. Three lines of sixteen characters is not a
-browsable catalogue, and the child is talking, not reading. `list_shows` returns to the *model*,
-which offers two or three options aloud.
-
-### 1.11 Which TV
-
-The device lives in one room. That room's TV is the default and is never spoken about. *"on the
-bedroom TV"* overrides it. The child is never asked which TV — being asked is the failure mode.
+Once switched to `/browse/entity-…`, the same mechanism worked first time. Any catalogue entry
+using the old `/series/<slug>/<id>` shape is dead.
 
 ---
 
-## Part 2 — What the machine does
+## 3. Firmware implications — all learned the hard way
 
-### 2.1 The honest limit: the protocol is write-only
+1. **One session per user action.** Connect, do the whole sequence, then keep the socket briefly.
+   Never reconnect mid-recipe.
+2. **~6 s warm-up after connect** before the first command, or it gets dropped.
+3. **The voice handshake needs retrying.** `start_voice()` timed out on the first attempt in *both*
+   runs and succeeded on the second. Retry 3–4 times with ~5 s between.
+4. **`current_app` is a lagging hint, not a state feed.** It reported `launcherx` while Disney+ was
+   demonstrably on screen, and needed ~8 s to settle after a real transition. Never gate the
+   sequence on it — use fixed delays and verify with the human.
+5. **The TV drifts back to the launcher on its own.** Any plan that leaves the TV parked somewhere
+   and returns later will fail.
+6. **Timings that worked:** 5 s after HOME, 12 s after a deep link, 14 s after speech, 8–10 s
+   between the two presses in Recipe B. Treat as minimums.
+7. **Netflix shows the profile picker on every launch**; Disney+ never did. Netflix needs an extra
+   press, position unverified.
 
-Worth stating plainly, because it shapes everything above. From
-[remotemessage.proto](https://github.com/tronikos/androidtvremote2/blob/main/src/androidtvremote2/remotemessage.proto),
-every content-bearing message is outbound: `remote_key_inject` (10), `remote_ime_batch_edit` (21),
-`remote_voice_begin/payload/end` (30/31/32), `remote_app_link_launch_request` (90). Inbound there is
-only `remote_configure`, `remote_set_active`, `remote_error`, `remote_ping_request`,
-`remote_ime_show_request`, `remote_start`.
+### TTS for Recipe B
 
-**There is no way to ask the TV what it has, and no way to read what is on screen.** Google TV's
-search index is server-side (Assistant + provider Watch Actions), not on the LAN. So:
+The voice channel needs **16-bit mono 8 kHz PCM**, chunks ≥ 8 KB (smaller are zero-padded), fed at
+roughly real time, with trailing silence so Assistant detects end-of-speech.
 
-- the device can never *verify* a show exists before launching;
-- the device can never *browse* on the user's behalf;
-- the only confirmation that a launch worked is a human looking at the TV.
+On device: `POST /v1/audio/speech` with `response_format: pcm` returns 24 kHz mono — decimate 3:1
+to 8 kHz. The project already does authenticated HTTPS POSTs to OpenAI for image generation, so
+this is the same pattern. Don't cache the audio: ~3 s of 8 kHz 16-bit is ~48 KB, and the partition
+table only has a 3 MB app slot in 4 MB flash.
 
-The interaction design above is built around that rather than fighting it: the model's knowledge
-does the "does this exist / where is it" work, and the human eye does the verification.
+---
 
-### 2.2 Launching: three tiers, best first
+## 4. What this means for the product
 
-| Tier | Link | Result |
-|---|---|---|
-| 1 | Title deep link — `https://www.disneyplus.com/series/bluey/7EPWKMkKuJZE` | The show starts. |
-| 2 | In-app **search** link — `https://www.netflix.com/search?q=paw+patrol` | The results grid appears **on the TV**. The human reads it; D-pad selects. |
-| 3 | Bare package name — `com.amazon.amazonvideo.livingroom` | *"It's on Prime, I've opened it for you."* |
+Recipe A is the build path. Recipe B is recorded above because it was measured and works, but it
+is **not being built** — reaching the media screen is done by deep link, and getting from there to
+playing is done by the model asking the child what they see (§4.3).
 
-Tier 2 is the answer to "search by name and show me what's possible" — the reporting surface is the
-TV, not the ESP32. Note this deliberately uses **per-app search**, not Google TV global search:
-global search would work and would even span apps, but its results include YouTube, which puts the
-forbidden thing on screen in front of the child. Per-app search stays inside an approved app.
-
-A new entry starts at tier 2 or 3. When someone confirms it played, the working link can be cached
-into the entry and it becomes tier 1 next time. **Links are a cache, never something a human types.**
-
-> Verify early: that Netflix/Disney+/Hulu accept a `?q=` search link on their *Android TV* builds is
-> the main unproven assumption in this design. Test it by hand with the console command in §4 before
-> building anything on top. If an app rejects it, that app degrades to tier 3.
-
-### 2.3 The list lives in NVS, keyed by name
-
-No IDs anywhere — not in the schema, not in the storage, not in speech.
+The stored entry:
 
 ```c
 typedef struct {
-    char     name[40];        /* "PAW Patrol" — the key, matched case/space-insensitively */
-    char     short_name[17];  /* OLED budget from §1.10                                   */
-    uint8_t  app;             /* index into the compiled-in whitelist                     */
-    char     link[128];       /* tier-1 deep link if known, else tier-2 search URL        */
+    char     name[40];        /* "Mickey Mouse Clubhouse" — the key, matched loosely */
+    char     short_name[17];  /* OLED budget, see §6                                 */
+    uint8_t  app;             /* index into the compiled-in provider whitelist       */
+    char     url[160];        /* https://www.disneyplus.com/browse/entity-<uuid>     */
     uint16_t play_count;
 } show_t;
 ```
 
-Stored as one NVS blob (`shows`), plus `requests` and a `journal` for §1.8/§1.9. The current
-partition table gives NVS `0x6000` (24 KB) at [partitions.csv](../partitions.csv) — roughly 100
-entries with room for the journal. Fine as-is; no repartition needed.
+### 4.1 Where the URL comes from — `find_show_url`
 
-Name matching normalises case, whitespace and a leading "the", which absorbs the small spelling
-differences between what the model emits and what was stored.
+A human never types a URL, and the model is never trusted to recall one. Entity UUIDs are opaque;
+asking a model to remember them produces confident nonsense — that is precisely what generated the
+error-41 red herring in §2.
 
-### 2.4 Making it feel instant
+**The Realtime API cannot search the web itself.** Verified against current docs (Aug 2026):
+`session.tools` accepts only `function` and `mcp`; hosted tools such as `web_search` reach Realtime
+only via `mcp` + `connector_id`, and there is no search connector. The 2026 web-search improvements
+are Responses-API-only. Developers who put `web_search` into a Realtime `session.update` report the
+model announcing a lookup and then hanging.
 
-Two things, both cheap, both worth more than any protocol optimisation:
+So the lookup is a **device-side function tool** backed by one HTTPS POST to the Responses API,
+which *does* have first-party web search:
 
-**Optimistic ack.** `play_show` validates against the list, paints the OLED, queues the launch and
-returns `"launching"` in well under 50 ms. The model starts speaking immediately. If the launch
-later fails, the worker pushes a follow-up — the primitives already exist in
-[webrtc.c](../main/webrtc.c):
-
-```c
-openai_send_text("The TV didn't answer. Tell the user briefly.");
-openai_trigger_response();
+```
+POST https://api.openai.com/v1/responses
+{
+  "model": "<responses model>",
+  "tools": [{"type": "web_search"}],
+  "input": "Find the US Disney+ watch page for the series Bluey.
+            Reply with ONLY the URL, in the form
+            https://www.disneyplus.com/browse/entity-<uuid>"
+}
 ```
 
-**Pre-warm on PTT press.** `openai_ptt_press()` fires 1–2 seconds before the request is even
-finished being spoken. Use it: kick off the TLS connect to the default TV right there, in the
-background. By the time `play_show` runs, the socket is usually already up and the launch is a
-single write.
+This is the same code shape as `handle_draw_image()` — auth header, JSON body, chunked read, cJSON
+parse — so the new work is the prompt and the parsing. It runs only when a parent adds a show, so
+several seconds of latency costs nothing. Region is **en-us** (California).
 
-Together these turn a 2 s cold path into a perceived-instant one, without touching the protocol.
+Rejected alternatives: a remote MCP search server (second vendor, second key, and the device
+can't constrain the reply format); Watchmode or similar aggregators (API key, quota, and their
+Android deep-link format is unverified); a parent pasting URLs (the device has one button and a
+128×64 screen, so it would need a web form — a workaround, not a product).
 
-### 2.5 Tool surface — four functions
+### 4.2 Nothing enters the list unproven
 
-Small enough that the model uses them reliably in a kid-facing conversation.
+The model's answer is never trusted. It is checked, then **demonstrated**:
 
-| Tool | Parameters | Notes |
-|---|---|---|
-| `play_show` | `show` *(enum: current list)*, `tv` *(enum, optional)* | The enum is the guardrail. |
-| `list_shows` | — | Returns names so the model can offer options aloud. |
-| `request_show` | `name` *(free text)* | Queues only. Touches nothing. |
-| `manage_list` | `action` *(add/remove/undo/rotate_word)*, `name`, `app`, `phrase` | Gated. Never launches anything. |
-
-Optional fifth: `tv_control(action: stop | pause | louder | quieter)` → `RemoteKeyInject`.
-This also replaces today's `SetVolume` stub at [webrtc.c:124](../main/webrtc.c#L124).
-
-**The critical asymmetry:** `play_show` takes a **closed enum** generated from the saved list, so
-the model cannot launch anything unapproved. `manage_list` takes **free text**, which is safe
-precisely because it never touches the TV — it only writes a row that a human just confirmed aloud.
-
-The enum stays correct as the list changes by re-sending `session.update` after every write —
-`send_function_desc()` already builds that payload, it just needs calling again.
-
-### 2.6 One change to the tool framework
-
-`attribute_t` has no way to express an enum, and `class_t` dispatches per-attribute rather than
-per-call. Both need fixing before any of this:
-
-```c
-struct attribute_t {
-    ...
-    const char **enum_vals;   /* NULL = free-form; rendered as JSON-Schema "enum" */
-    int          enum_num;
-};
-
-struct class_t {
-    ...
-    int (*invoke)(class_t *cls, cJSON *args);   /* called once, after all args are parsed */
-};
+```
+Parent  "Add Bluey"
+ESP32   find_show_url("Bluey")  → Responses API + web_search → URL
+ESP32   validate: host ∈ whitelist, path matches that provider's shape
+ESP32   launch it on the TV
+Model   "Is Bluey on the screen?"
+Parent  "yes"
+ESP32   save to NVS
 ```
 
-Per-attribute callbacks can't work for `play_show(show, tv)` — `match_and_execute()` fires them in
-schema order, so `show` would run before `tv` was parsed
-([webrtc.c:894-931](../main/webrtc.c#L894-L931)). Existing tools keep working with `invoke == NULL`.
+A hallucinated or stale URL fails visibly at the launch step and is discarded. Every entry that
+reaches NVS has been seen working on the actual TV, which is a stronger guarantee than any
+resolver could give — and it makes the list self-repairing when a provider changes URL formats
+again, as Disney+ already has once.
 
-Tool execution also has to move off the data-channel callback onto a worker task —
-`handle_draw_image()` already blocks that thread for up to 60 s
-([webrtc.c:229](../main/webrtc.c#L229)), and OLED updates take `lvgl_port_lock()`.
+### 4.3 From media screen to playing
 
-And the two OLED draw paths don't compose: `oled_display_image*()` writes straight to the panel
-behind LVGL's back (hence `restore_status_line()` at
-[oled_display.c:237-246](../main/oled_display.c#L237-L246)), so LVGL still thinks the screen is
-clean and the next `oled_display_text()` only repaints its own rectangle, leaving image pixels
-around it. Needs an `oled_display_clear_content()` doing a full-screen invalidate.
+No timed presses — that was measured as fragile and was the wrong instinct. The model asks a short,
+concrete question and sends a single key based on the answer:
 
----
+```c
+tv_key(key: enum["ok","up","down","left","right","back"], times: int = 1)
+```
 
-## Part 3 — The guardrails
+```
+Bot   "Do you see a play button?"
+Kid   "yes"
+Bot   → tv_key("ok")
+```
 
-### 3.1 Where enforcement actually lives
+`ok` alone is expected to cover most cases — Disney+ landed on Continue/Play both times it was
+tested. The direction keys exist for the cases it doesn't, notably Netflix's profile picker, which
+appears on every launch. The child is the sensor the protocol refuses to be.
+
+### Enforcement, unchanged and still structural
 
 | Layer | Strength |
 |---|---|
-| Four allowed apps, **compiled in**, unreachable by any voice command | absolute |
-| `play_show` takes a closed enum built from the saved list | very strong |
-| On-device name lookup — an unmatched name launches nothing | very strong |
-| Launch refuses any link whose host doesn't match its declared app | strong |
-| Unconditional denylist on `youtube.com`, `youtu.be`, `com.google.android.youtube*` | belt-and-braces |
-| System prompt | tone only — **not** enforcement |
+| Provider whitelist compiled in, unreachable by any voice command | absolute |
+| `play_show` takes a **closed enum** built from the saved names | very strong |
+| ESP32 composes the spoken phrase — the model never supplies text sent to the TV | very strong |
+| `"on <service>"` pinned in every phrase, so Assistant can't drift to YouTube | strong |
+| Denylist on `youtube.com` / `youtu.be` / `com.google.android.youtube*` for Recipe A URLs | belt-and-braces |
 
-The prompt shapes *how* the assistant says no. It is never what makes no happen.
-
-### 3.2 Why "no YouTube" is structural
-
-There is no YouTube row, no free-form URL parameter on any tool that reaches the TV, and the app
-whitelist is a compile-time array. A leaked passphrase, a confused model, and a determined
-seven-year-old all hit the same wall: the only thing `play_show` can emit is a name that is already
-in NVS, and the only thing NVS entries can point at is one of four apps.
-
-### 3.3 Prompt (tone, not policy)
-
-> You help children pick cartoons. Use `play_show` for anything on their list — do it straight
-> away, don't ask them to confirm. If they ask for something not on the list, never just say no:
-> suggest two or three from their list that are close to what they wanted, and offer to ask a
-> grown-up. YouTube isn't available on this TV. Changing the list needs a grown-up. Keep answers to
-> one or two short sentences — you're talking to a small child.
+Recipe B is *safer* than the link approach, not less safe: the model picks a name from a closed
+list, and the device — not the model — turns that name into speech.
 
 ---
 
-## Part 4 — Build order
+## 5. Revised build order
 
 | Phase | Work | Est. |
 |---|---|---|
-| **0** | Framework: class-level `invoke`, `enum_vals`, tool worker task, `oled_display_clear_content()` (§2.6). | ½ day |
-| **1** | `components/atv_remote/`: TLS + varint framing + configure/set_active/ping + `launch()` + `send_key()`. Pair off-device (§5). Console: `tv launch <url>` — **use it to settle the tier-2 search-link question before anything else** (§2.2). | 1–2 days |
-| **2** | NVS list + name matching + `play_show`/`list_shows` + OLED states + optimistic ack + PTT pre-warm (§2.3–2.4). **Flow A works end to end.** | 1 day |
-| **3** | `request_show`, `manage_list`, passphrase + parent mode + journal + `session.update` refresh (§1.7–1.9). | 1 day |
-| **4** *(optional)* | `tv_control`, per-show OLED icons via the existing 1 KB bitmap path, quiet hours, mDNS instead of static IPs. | 1–2 days |
+| **0** | Framework: class-level `invoke`, `enum_vals` on `attribute_t`, tool worker task, `oled_display_clear_content()` (§7). | ½ day |
+| **1** | `components/atv_remote/`: TLS + varint framing + configure/set_active/ping + `launch()` + `send_key()` + **persistent session**. Pair off-device (§8). Console `tv play <name>`. | 2 days |
+| **2** | Recipe A end to end from the console: launch entity URL, then `tv_key`. | ½ day |
+| **3** | `find_show_url` (§4.1) + validation + launch-and-confirm (§4.2); NVS list. | 1 day |
+| **4** | `play_show`/`list_shows`/`tv_key` as Realtime tools, OLED states, optimistic ack, PTT pre-warm. **Flow A works end to end.** | 1 day |
+| **5** | `request_show`, `manage_list`, passphrase parent mode, journal, `session.update` refresh. | 1 day |
 
-Ship after phase 2 and live with it for a week before building phase 3. Flow A is 95% of the value;
-if it isn't delightful, nothing else matters.
+The voice channel (Recipe B) is **not in the build plan** — it stays in §1 as a measured result in
+case the deep-link path ever needs a fallback.
+
+Netflix's profile picker needs its own timing pass — do it once Disney+ is solid.
 
 ---
 
-## Part 5 — Pairing, once, off-device
+## 6. The interaction design
 
-The client certificate *is* the identity. Pair the same cert with both TVs from a PC, then embed it
-— the firmware never implements the pairing channel (port 6467), so there's no PIN UI and no cert
-generation on-device.
+Unchanged by the testing, and now backed by a mechanism that actually plays.
+
+> **A child never navigates, and never hears "no" without an alternative.
+> A parent never edits a file.**
+
+- **On the list** → plays immediately, no confirmation, ever. OLED shows `Mickey Mouse` / `Disney+`,
+  status `→ Bedroom`. Optimistic ack: `play_show` returns in <50 ms and the ~25 s recipe runs on a
+  worker, so the model speaks at once. PTT press pre-warms the TLS session.
+- **Not on the list** → never a bare no. Alternatives from the list, then *"I can ask a grown-up"* →
+  queued request. OLED: `Not on list:` / name, status `Ask a grown-up`.
+- **Vague ask** ("something with dinosaurs") → zero tool calls until the final `play_show`; the
+  model already knows what the shows are.
+- **YouTube** → *"YouTube isn't on this TV, but Bluey is."* Structural, not prompt-based.
+- **Parent edits** → passphrase → **loud** parent mode (OLED banner, chime, spoken), 60 s, batched,
+  every change journalled and reversible.
+
+**On the passphrase:** a word said aloud near children is compromised on first use. Don't design for
+secrecy, design to bound damage — a leaked word can't reach a non-whitelisted app, can't be used
+covertly, and every change is undoable. Worst case: a child adds a cartoon.
+
+**OLED budget** (128×64, measured from the code): content ~3 lines × 16 chars, status ~14 chars
+clipped. Show `short_name`, never the full title. Don't render the show list — three lines is not a
+catalogue, and the child is talking, not reading.
+
+---
+
+## 7. Changes needed in the existing code
+
+- `class_t` needs `int (*invoke)(class_t*, cJSON *args)` called **once** after all args are parsed.
+  Per-attribute callbacks can't express `play_show(show, tv)` — `match_and_execute()` fires them in
+  schema order ([webrtc.c:894-931](../main/webrtc.c#L894-L931)).
+- `attribute_t` needs `enum_vals`/`enum_num` rendered as JSON-Schema `enum`, re-sent via
+  `send_function_desc()` whenever the list changes.
+- Tool execution must move off the data-channel callback — `handle_draw_image()` already blocks it
+  for up to 60 s ([webrtc.c:229](../main/webrtc.c#L229)), and a play recipe blocks for ~25 s.
+- `oled_display_image*()` bypasses LVGL (hence `restore_status_line()` at
+  [oled_display.c:237-246](../main/oled_display.c#L237-L246)), so LVGL thinks the screen is clean
+  and the next `oled_display_text()` leaves image pixels around it. Needs a full-screen invalidate.
+
+---
+
+## 8. Pairing, once, off-device
+
+The client certificate *is* the identity. Pair the same cert with both TVs from a PC; the firmware
+then never implements port 6467.
 
 ```bash
-pip install androidtvremote2
-python -m androidtvremote2 --host 192.168.1.42    # PIN shown on TV 1
-python -m androidtvremote2 --host 192.168.1.57    # same cert, TV 2
+pip install androidtvremote2      # needs a Python with pip — 3.12 here, 3.10 had none
+python -m androidtvremote2 --host 192.168.0.187    # 6-char HEX code on the TV
 ```
+
+Working scripts from this session are in the scratchpad: `pair.py`, `play.py`, `voice_cmd.py`,
+`launch.py`, `press.py`, `scan_atv.py`.
 
 ```cmake
 EMBED_TXTFILES "certs/client.crt" "certs/client.key"
 ```
 
-Gitignore `main/certs/` alongside `settings.h`. This matters extra here because the only input is
-one button and a 128×64 screen: on-device PIN entry would be a hold-to-cycle digit picker, six
-times, for something that happens twice in the device's life.
-
-> Anyone who can read the flash can control the TVs. Enable flash encryption if that matters;
-> re-pairing from *Settings → Remotes & Accessories* revokes.
+Gitignore `main/certs/`. The client name (`openai-esp32`) is what appears under
+*Settings → Remotes & Accessories*, which is also where it gets revoked.
 
 ---
 
-## Part 6 — Protocol reference
+## 9. Protocol reference
 
-**Ports.** 6466 remote (used), 6467 pairing (not implemented on-device).
-**TLS.** 1.2, client certificate required, server cert self-signed → skip verification (leave
-`cacert_buf` NULL in `esp_tls_cfg_t`).
-**Framing.** varint length prefix, then the `RemoteMessage`.
-**Handshake.** TV sends `remote_configure` → echo it (`code1 = 622`,
-`device_info{unknown1=1, unknown2="1", package_name, app_version}`) → TV sends `remote_set_active`
-→ echo (`active = 622`) → live. Answer every `remote_ping_request` with a matching
-`remote_ping_response`.
+**Ports** 6466 remote / 6467 pairing. **TLS 1.2**, client cert required, server cert self-signed →
+skip verification. **Framing** varint length prefix + `RemoteMessage`.
 
-Messages used: `remote_configure` (1), `remote_set_active` (2), `remote_ping_request/response`
-(8/9), `remote_key_inject` (10), `remote_app_link_launch_request` (**90**, one string field).
+**Handshake** TV sends `remote_configure` → echo (`code1 = 622`) → TV sends `remote_set_active` →
+echo (`active = 622`) → live. Answer every `remote_ping_request`.
 
-**No nanopb needed.** Every message emitted is one string or one varint:
+Messages used: `remote_configure` (1), `remote_set_active` (2), `ping_request/response` (8/9),
+`remote_key_inject` (10), `remote_voice_begin/payload/end` (30/31/32),
+`remote_app_link_launch_request` (**90**).
+
+Feature bits: `VOICE = 2**3`, `VOLUME = 2**6`, `APP_LINK = 2**9`. The TV reports supported features
+during configure — check `APP_LINK` before relying on it.
+
+**No nanopb needed** — every message emitted is one string or one varint:
 
 ```c
 /* RemoteMessage{ field 90: RemoteAppLinkLaunchRequest{ field 1: app_link } } */
@@ -423,36 +350,41 @@ static int encode_launch(uint8_t *out, size_t cap, const char *link)
 }
 ```
 
-Decoding only needs to spot tag `0x42` (field 8, ping) and echo `val1`; skip everything else
-generically. [nanopb](https://components.espressif.com/components/nikas-belogolov/nanopb) is in the
-ESP registry if the full proto is ever wanted.
+Keycodes: HOME 3, DPAD_CENTER 23, POWER 26, MEDIA_PLAY_PAUSE 85.
 
-**Keycodes** for `tv_control`: HOME 3, DPAD_CENTER 23, VOLUME_UP 24, VOLUME_DOWN 25, POWER 26,
-MEDIA_PLAY_PAUSE 85.
-
-**RAM.** `CONFIG_MBEDTLS_EXTERNAL_MEM_ALLOC=y` + PSRAM is already set, so session buffers land in
-PSRAM. Add `CONFIG_MBEDTLS_SSL_IN_CONTENT_LEN=4096` / `OUT_CONTENT_LEN=2048` — these messages are
-tiny and it saves ~26 KB per session. One warm session to the default TV is enough (§2.4).
+**RAM** `CONFIG_MBEDTLS_EXTERNAL_MEM_ALLOC=y` + PSRAM already set. Add
+`CONFIG_MBEDTLS_SSL_IN_CONTENT_LEN=4096` / `OUT_CONTENT_LEN=2048` — but note voice payloads are
+20 KB chunks, so size the out buffer for those.
 
 ---
 
-## Part 7 — Things to verify early
+## 10. Dead ends — do not re-litigate
 
-1. **Tier-2 search links on Android TV builds** (§2.2) — the one unproven assumption. Test first.
-2. **Deep links often land on a detail page rather than autoplaying.** Budget for an optional
-   `DPAD_CENTER` a few seconds after launch, per entry.
-3. **Profile pickers intercept deep links.** Set each app to the Kids profile manually, once.
-4. **Static DHCP reservations** for both TVs until mDNS lands in phase 4.
-5. **Flash headroom** — 3 MB factory app in a 4 MB flash ([partitions.csv](../partitions.csv)).
-   The new code is small, but check before adding icon bitmaps.
+There is **no way to search the TV and get results back.** Every content-bearing message in
+`remotemessage.proto` is outbound; the only inbound ones are configure, set_active, error, ping,
+ime_show and start. Google TV's search index is server-side, not on the LAN.
+
+Also ruled out by measurement, not opinion: in-app search links (`?q=` dropped), IME typing (no
+session), keycode typing (letter grid), `intent://` (unparsed), `android-app://` (no-op),
+`autoplay=true` (ignored). And no streamer offers a public API — **Netflix shut its public API down
+on 14 Nov 2014**; Amazon's own docs say deep-link structure is *"known only to the app"*; Disney+
+and Hulu never had one.
+
+Entity URLs therefore come from `find_show_url` (§4.1) — a device-side function tool calling the
+Responses API with `web_search` — never from the model's memory, never from a human typing.
+
+Also ruled out: **`web_search` as a Realtime tool type.** Realtime accepts only `function` and
+`mcp`; there is no search connector, and the 2026 web-search work was Responses-API-only. Don't
+re-check this every time it's suggested — check the changelog date instead.
 
 ---
 
 ## Sources
 
-- [tronikos/androidtvremote2](https://github.com/tronikos/androidtvremote2) — reference implementation; the pairing tool in §5
-- [remotemessage.proto](https://github.com/tronikos/androidtvremote2/blob/main/src/androidtvremote2/remotemessage.proto) — field numbers in §2.1 / §6
-- [louis49/androidtv-remote](https://github.com/louis49/androidtv-remote) — source of the `622` handshake constant
-- [nguyluky/ESP32_android_tv_remote_v2](https://github.com/nguyluky/ESP32_android_tv_remote_v2) — existing ESP32 port (pairing/commands still TODO); useful for keycodes
-- [HA deep-linking guide](https://community.home-assistant.io/t/android-tv-remote-app-links-deep-linking-guide/567921) — deep-link and package-name formats
-- [XDA: ESP32 Google TV remote](https://www.xda-developers.com/replaced-google-tv-remote-esp32-display-controls-home-assistant/) — proof native ATV v2 runs on an ESP32-S3
+- [tronikos/androidtvremote2](https://github.com/tronikos/androidtvremote2) — reference implementation used for all testing
+- [remotemessage.proto](https://github.com/tronikos/androidtvremote2/blob/main/src/androidtvremote2/remotemessage.proto) — field numbers
+- [louis49/androidtv-remote](https://github.com/louis49/androidtv-remote) — source of the `622` constant
+- [Google Media Actions: identify the deep links](https://developers.google.com/actions/media/collect-information/identify-the-deep-links?hl=en) — `android-app://` format and `autoplay=true` (both measured as no-ops here)
+- [Amazon Fire TV deep linking](https://developer.amazon.com/docs/fire-tv/deep-linking-featured-content.html) — "known only to the app"
+- [Netflix API shutdown](https://techcrunch.com/2014/06/13/netflix-api-shutdown) — 14 Nov 2014
+- [Watchmode API](https://api.watchmode.com/) — deep-link aggregator, optional

@@ -29,6 +29,7 @@
 #include <math.h>
 #include "media_sys.h"
 #include "oled_display.h"
+#include "printer_manager.h"
 
 static int start_chat(int argc, char **argv)
 {
@@ -208,6 +209,15 @@ static void thread_scheduler(const char *thread_name, media_lib_thread_cfg_t *th
         thread_cfg->priority = 5;
         thread_cfg->core_id = 0;
     }
+    if (strcmp(thread_name, "printer") == 0) {
+        // mDNS scan then an IPP upload - seconds of blocking work, so core 0
+        // alongside img_gen. The stack carries a nested chain (result array,
+        // report buffer, IPP request and reply buffers, then esp_http_client)
+        // rather than one flat frame, hence 12K despite there being no TLS.
+        thread_cfg->stack_size = 12 * 1024;
+        thread_cfg->priority = 5;
+        thread_cfg->core_id = 0;
+    }
     if (strcmp(thread_name, "rec2play") == 0) {
         thread_cfg->stack_size = 25 * 1024;  // Large stack for OPUS encoding
         thread_cfg->priority = 15;
@@ -317,6 +327,9 @@ void app_main(void)
     init_console();
     oled_display_status("WiFi...");
     network_init(WIFI_SSID, WIFI_PASSWORD, network_event_handler);
+    // Needs esp_netif and NVS, both brought up by network_init(). Starts no
+    // scan - printers are looked for only when the model asks.
+    printer_manager_init();
     while (1) {
         media_lib_thread_sleep(2000);
         query_webrtc();

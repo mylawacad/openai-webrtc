@@ -43,6 +43,7 @@ Thread affinity is assigned by `thread_scheduler()` in `main.c` **by thread name
 | --- | --- | --- |
 | `pc_task`, `pc_send`, `Adec`, `rec2play` | 1 | audio/WebRTC — keep this core clear |
 | `img_gen` | 0 | blocking HTTPS + JPEG decode |
+| `printer` | 0 | mDNS scan + IPP upload |
 
 New blocking tools: add a named entry pinned to **core 0**, priority ≤ 5.
 
@@ -82,12 +83,55 @@ int a = oled_activity_begin("Print");  // right zone, returns id (-1 if full)
 oled_activity_end(a);                  // pair it in the same thread
 ```
 
-4 concurrent slots; extras collapse to `Draw+2`. Keep names ≤ 9 chars (76px zone).
+4 concurrent slots; extras collapse to `Draw+2`. **Keep names ≤ 7 chars** —
+`ACTIVITY_CHARS` is 7 and `oled_activity_begin()` truncates silently, so an
+8-character name reaches the panel with its last letter missing.
 The state zone widens to the full line when no tool is running, so long boot
 messages fit. Truth lives in `state_text` / `activities[]`, not in the labels, so
 the line can be repainted after an image releases the screen.
 
-### 5. Secrets
+### 5. Long-running tools must refuse to overlap, not cancel
+
+`DrawImage` used to "cancel" a previous run by calling
+`esp_http_client_cleanup()` on the handle from the *new* call's task while the
+old `img_gen` thread was still parked inside `esp_http_client_read()` on it —
+a use-after-free, then a double free when that thread cleaned up too.
+
+Both `DrawImage` and the printer tools now hold a plain busy flag
+(`image_generation_in_progress`, `printer_busy`) and refuse a second call while
+one is running. **Clear the flag in the worker thread, not on each failure path
+inside the work function** — `draw_image_blocking()` has thirteen of them, and
+missing one wedges the tool off permanently.
+
+A handle owned by another thread cannot be freed from outside it. If a tool ever
+genuinely needs cancelling, it has to cooperate.
+
+### 6. Do not write internal flash while a call is up. Use the SD card.
+
+A flash write disables the cache and halts the other core. With WiFi, I2S and
+WebRTC live that is enough to hard-freeze the device — and you get **no panic
+output**, because the panic handler deadlocks against whatever `printf` the peer
+task was already in the middle of. The tell is the speaker looping the last few
+notes: that is the I2S DMA replaying its buffer because the CPU stopped.
+
+This cost hours. The trigger was `nvs_open(..., NVS_READWRITE)` on a namespace
+that did not exist yet — opening for write *creates* it, which is a flash write.
+Even `NVS_READONLY` only avoids it by accident of there being nothing to write.
+
+Runtime state belongs on the SD card (`/sdcard/...`), not in NVS. NVS is for
+things written once at boot, like the WiFi credentials in `network.c`.
+
+`sdcard_init()` (`board.c`) mounts the Freenove board's microSD on GPIO39/38/40
+(1-bit SDMMC, clear of the audio and display pins) and **never formats it**.
+Every user checks `sdcard_is_mounted()` and degrades gracefully — pulling the
+card must not break a feature, only make it slower or use more memory.
+
+**Paths must be 8.3.** `CONFIG_FATFS_LFN_NONE=y`, so eight characters of name and
+**three** of extension. `printers.json` cannot be created — `fopen` just returns
+NULL with no other symptom. It is `printers.jsn` for that reason; `img0.jpg` is
+fine.
+
+### 7. Secrets
 
 `main/settings.h` holds the API key and WiFi credentials and is gitignored
 (`**/settings.h`). `main/settings.h.example` is the tracked template.

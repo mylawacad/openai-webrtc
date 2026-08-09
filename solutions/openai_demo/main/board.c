@@ -13,6 +13,7 @@
 #include "settings.h"
 #include "esp_codec_dev.h"
 #include "oled_display.h"
+#include "sdcard.h"
 
 static const char *TAG = "Board_MAX98357A_SPH0645";
 
@@ -71,4 +72,8 @@ void init_board(void)
     } else {
         ESP_LOGW(TAG, "OLED display initialization failed (continuing without display)");
     }
+
+    // Optional: images awaiting printing are staged here instead of in RAM.
+    // sdcard_init() logs and shrugs if there is no card.
+    sdcard_init();
 }

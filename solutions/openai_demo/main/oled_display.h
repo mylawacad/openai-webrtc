@@ -76,7 +76,8 @@ int oled_display_status(const char *status);
  * @brief Mark a background tool as running (right zone of the status line)
  *
  * @note Independent of oled_display_status(), which owns the conversation state
- *       on the left. Keep names short (<=9 chars) - e.g. "Draw", "Print", "TV".
+ *       on the left. Keep names to 7 characters or fewer - e.g. "Draw", "Print",
+ *       "TV". Longer names are silently truncated to fit the zone.
  *       With several running, the line shows "Draw+2".
  *
  * @param name Short tool name
