@@ -30,6 +30,8 @@
 #include "media_sys.h"
 #include "oled_display.h"
 #include "printer_manager.h"
+#include "tv_ctl.h"
+#include "parent_lock.h"
 
 static int start_chat(int argc, char **argv)
 {
@@ -218,6 +220,25 @@ static void thread_scheduler(const char *thread_name, media_lib_thread_cfg_t *th
         thread_cfg->priority = 5;
         thread_cfg->core_id = 0;
     }
+    if (strcmp(thread_name, "tv_ctl") == 0) {
+        // A TLS handshake to the TV, then multi-second waits between the steps
+        // of the play recipe. Core 0 with the other blocking tools. 10K matches
+        // img_gen, which does the same kind of work: the deep frame is the
+        // mbedTLS handshake, and the RSA-2048 CertificateVerify allocates
+        // several MPI temporaries under it.
+        thread_cfg->stack_size = 10 * 1024;
+        thread_cfg->priority = 5;
+        thread_cfg->core_id = 0;
+    }
+    if (strcmp(thread_name, "shows") == 0) {
+        // A web search through the Responses API, then a multipart upload to the
+        // vector store - two TLS sessions and several kilobytes of JSON, so the
+        // frame is deep for the same reason img_gen's is. Core 0 with the other
+        // blocking tools; it must never compete with the audio on core 1.
+        thread_cfg->stack_size = 10 * 1024;
+        thread_cfg->priority = 5;
+        thread_cfg->core_id = 0;
+    }
     if (strcmp(thread_name, "rec2play") == 0) {
         thread_cfg->stack_size = 25 * 1024;  // Large stack for OPUS encoding
         thread_cfg->priority = 15;
@@ -325,6 +346,17 @@ void app_main(void)
     }
     oled_display_status("Console init");
     init_console();
+    // Before network_init(), not after. That call returns as soon as
+    // esp_wifi_start() is issued, and association then fires
+    // network_event_handler -> start_webrtc() -> build_classes(), which bakes
+    // the show names into the PlayShow description. Losing that race would
+    // advertise an empty list for the whole session, and build_once latches so
+    // it never recovers. This needs only the SD card, mounted by init_board().
+    tv_catalog_init();
+    // Reads the remembered televisions off the same card. Separate from the
+    // catalogue because a house with no approved shows and a house with no
+    // television are different problems, and only the first one hides the tools.
+    tv_ctl_init();
     oled_display_status("WiFi...");
     network_init(WIFI_SSID, WIFI_PASSWORD, network_event_handler);
     // Needs esp_netif and NVS, both brought up by network_init(). Starts no
@@ -333,6 +365,17 @@ void app_main(void)
     while (1) {
         media_lib_thread_sleep(2000);
         query_webrtc();
+        // Nothing in the pairing protocol polls the connection, so an abandoned
+        // pairing code would hold a socket and its TLS buffers until reboot.
+        // Returns immediately unless a window is actually open.
+        tv_ctl_tick();
+        // Closes the grown-up window when its five minutes are up, rather than
+        // leaving it open until someone next tries to use it
+        parent_lock_tick();
+        // Uploads any approved show the search index does not have yet. Asks the
+        // index what it holds rather than trusting a local flag, so a store that
+        // was emptied, or a card moved between devices, repairs itself.
+        show_index_tick();
     }
     
 }

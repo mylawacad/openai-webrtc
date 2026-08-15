@@ -27,6 +27,11 @@
 #include "esp_heap_caps.h"
 #include "mbedtls/base64.h"
 #include "printer_manager.h"
+#include "tv_ctl.h"
+#include "parent_lock.h"
+#include "show_finder.h"
+#include "show_index.h"
+#include "cast_client.h"
 #include "sdcard.h"
 
 #define TAG "OPENAI_APP"
@@ -110,6 +115,11 @@ typedef struct {
 // One printer operation at a time. Both discovery and printing take seconds, and
 // a second call while one runs would only stack threads up behind it.
 static volatile bool printer_busy = false;
+
+// Same for the TV, and for a second reason: the play recipe and the keypress
+// that follows it must run on one connection, so overlapping them would have the
+// press land on whatever the other request had just put on screen.
+static volatile bool tv_busy = false;
 
 // Held at the end of a printer job purely so the OLED activity marker is
 // readable. Costs nothing: it runs on the printer thread, which nothing waits
@@ -207,42 +217,6 @@ static bool take_print_source(print_source_t *src)
     }
     media_lib_mutex_unlock(jpeg_lock);
     return src->path[0] != '\0' || src->buf != NULL;
-}
-
-static int set_light_on_off(attribute_t *attr)
-{
-    printf("Light set to %s\n", attr->b_state ? "ON" : "OFF");
-    return 0;
-}
-
-static int set_light_color_red(attribute_t *attr)
-{
-    printf("Red set to %d\n", attr->i_value);
-    return 0;
-}
-
-static int set_light_color_blue(attribute_t *attr)
-{
-    printf("Blue set to %d\n", attr->i_value);
-    return 0;
-}
-
-static int set_light_color_green(attribute_t *attr)
-{
-    printf("Green set to %d\n", attr->i_value);
-    return 0;
-}
-
-static int set_speaker_volume(attribute_t *attr)
-{
-    printf("Volume set to %d\n", attr->i_value);
-    return 0;
-}
-
-static int set_door_state(attribute_t *attr)
-{
-    printf("Door is %s\n", attr->b_state ? "Opened" : "Closed");
-    return 0;
 }
 
 // A tool handler must only ever set_function_output(). process_json() sends the
@@ -1307,48 +1281,618 @@ static class_t *build_print_class(void)
     return print;
 }
 
-static class_t *build_volume_class(void)
+// Runs on its own thread (core 0): opens the show on the TV. Tens of seconds of
+// TLS plus deliberate settle time, so it must never be on the peer task.
+static void tv_play_thread(void *arg)
 {
-    class_t *vol = (class_t *)calloc(1, sizeof(class_t));
-    if (vol == NULL) {
-        return NULL;
-    }
-    static attribute_t vol_attrs[] = {
-        {
-            .name = "volume",
-            .desc = "Speaker volume range 0-100",
-            .type = ATTRIBUTE_TYPE_INT,
-            .control = set_speaker_volume,
-            .required = true,
-        },
-    };
-    vol->name = "SetVolume";
-    vol->desc = "Changes speaker volume";
-    vol->attr_list = vol_attrs;
-    vol->attr_num = ELEMS(vol_attrs);
-    return vol;
+    // A copy, not a pointer into the catalogue: RemoveShow runs on the `shows`
+    // thread with its own busy flag, and removing an entry memmoves the ones
+    // after it down. A pointer would quietly start naming a different show
+    // half way through a launch.
+    tv_show_t *show = (tv_show_t *)arg;
+    ESP_LOGI(TAG, "TV play thread up (%s)", show->name);
+    int activity = oled_activity_begin("TV");
+
+    char report[512];
+    tv_ctl_play(show, report, sizeof(report));
+
+    free(show);
+    oled_activity_end(activity);
+    tv_busy = false;
+    tool_report(report);
+    media_lib_thread_destroy(NULL);
 }
 
-static class_t *build_door_class(void)
+// Runs on its own thread (core 0): one keypress. Short when a session is already
+// open, but it may have to build one first, which is seconds of TLS.
+static void tv_key_thread(void *arg)
 {
-    class_t *vol = (class_t *)calloc(1, sizeof(class_t));
-    if (vol == NULL) {
-        return NULL;
+    char *key_name = (char *)arg;
+    ESP_LOGI(TAG, "TV key thread up (%s)", key_name);
+    int activity = oled_activity_begin("TV");
+
+    char report[512];
+    tv_ctl_press_key(key_name, report, sizeof(report));
+    free(key_name);
+
+    // A press on a live session lands in milliseconds, so hold the marker long
+    // enough to be seen
+    media_lib_thread_sleep(PRINTER_STATUS_LINGER_MS);
+    oled_activity_end(activity);
+    tv_busy = false;
+    tool_report(report);
+    media_lib_thread_destroy(NULL);
+}
+
+static int handle_play_show(attribute_t *attr)
+{
+    // The enforcement point. An unmatched name resolves to nothing and nothing
+    // is launched - the model's string is never passed to the TV, only a
+    // catalogue entry is. This is what makes "no YouTube" structural.
+    const tv_show_t *show = tv_catalog_find(attr->s_value);
+    if (show == NULL) {
+        set_function_output("\"%s\" is not on the approved list, so nothing was played. Do "
+                            "not try again with a different spelling. Call FindShow with "
+                            "what the child actually said - it will come back with real "
+                            "shows you can then offer by name. Do NOT name shows from "
+                            "memory; only what FindShow returns is really on this device.",
+                            attr->s_value ? attr->s_value : "");
+        return 0;
     }
-    static attribute_t vol_attrs[] = {
-        {
-            .name = "open",
-            .desc = "Open or close the door",
-            .type = ATTRIBUTE_TYPE_BOOL,
-            .control = set_door_state,
-            .required = true,
-        },
-    };
-    vol->name = "OpenDoor";
-    vol->desc = "Toggle the door state to open or close";
-    vol->attr_list = vol_attrs;
-    vol->attr_num = ELEMS(vol_attrs);
-    return vol;
+    if (tv_busy) {
+        set_function_output("The TV is already doing something. Wait for it to report back.");
+        return 0;
+    }
+    tv_show_t *job = (tv_show_t *)malloc(sizeof(tv_show_t));
+    if (job == NULL) {
+        set_function_output("Error: Out of memory.");
+        return -1;
+    }
+    *job = *show;
+    tv_busy = true;
+
+    media_lib_thread_handle_t thread = NULL;
+    if (media_lib_thread_create_from_scheduler(&thread, "tv_ctl", tv_play_thread,
+                                               job) != 0) {
+        tv_busy = false;
+        free(job);
+        ESP_LOGE(TAG, "Failed to start TV play thread");
+        set_function_output("Error: Could not start the TV.");
+        return -1;
+    }
+    // The wait is long and the child is standing there, so the model is told to
+    // stay quiet rather than fill it. The system message that follows is the
+    // only thing that knows whether it worked - it is checked against the
+    // television, not guessed.
+    set_function_output("Starting %s. This can take up to two minutes if the TV was asleep. "
+                        "Do not narrate the wait and do not ask anything yet - a system "
+                        "message will say whether it is really playing.", show->name);
+    return 0;
+}
+
+static int handle_tv_key(attribute_t *attr)
+{
+    if (!tv_ctl_key_valid(attr->s_value)) {
+        set_function_output("That is not a button on the remote. Use ok, up, down, left, "
+                            "right, back or home.");
+        return 0;
+    }
+    if (tv_busy) {
+        set_function_output("The TV is already doing something. Wait for it to report back.");
+        return 0;
+    }
+
+    char *key_name = strdup(attr->s_value);
+    if (key_name == NULL) {
+        set_function_output("Error: Out of memory.");
+        return -1;
+    }
+    tv_busy = true;
+
+    media_lib_thread_handle_t thread = NULL;
+    if (media_lib_thread_create_from_scheduler(&thread, "tv_ctl", tv_key_thread,
+                                               key_name) != 0) {
+        tv_busy = false;
+        free(key_name);
+        ESP_LOGE(TAG, "Failed to start TV key thread");
+        set_function_output("Error: Could not press the button.");
+        return -1;
+    }
+    // Queued, not sent: the session is checked on the thread, which refuses the
+    // press if the connection had dropped, since OK on the launcher can open any
+    // app. Both outcomes report back, so the model is always woken.
+    set_function_output("Sending that button press. Wait for the system message, then say "
+                        "nothing unless it reports a problem.");
+    return 0;
+}
+
+// Everything that touches a television and is not PlayShow or TvKey: finding
+// them, pairing, choosing between them, and asking or changing what is playing.
+// They share one thread because every one can end up inside a TLS handshake,
+// and even the cheap-looking ones wait on the same lock a running launch holds
+// for twenty seconds.
+typedef enum {
+    TV_OP_DISCOVER,
+    TV_OP_PAIR,
+    TV_OP_CODE,
+    TV_OP_SELECT,
+    TV_OP_PLAYBACK,
+} tv_op_t;
+
+typedef struct {
+    tv_op_t op;
+    bool    flag;    // DISCOVER: search the network even if some are known
+    char    arg[64]; // a television name, a pairing code, or pause/resume
+} tv_op_job_t;
+
+// Runs on its own thread (core 0).
+static void tv_op_thread(void *arg)
+{
+    tv_op_job_t *job      = (tv_op_job_t *)arg;
+    int          activity = oled_activity_begin("TV");
+    // Initialised because it is reported unconditionally below; every tv_ctl_*
+    // path fills it today, and a future one that forgets should say nothing
+    // rather than hand the model a stack frame.
+    char report[512] = "";
+
+    switch (job->op) {
+        case TV_OP_DISCOVER:
+            tv_ctl_discover(job->flag, report, sizeof(report));
+            break;
+        case TV_OP_PAIR:
+            tv_ctl_pair_begin(job->arg, report, sizeof(report));
+            break;
+        case TV_OP_CODE:
+            tv_ctl_pair_code(job->arg, report, sizeof(report));
+            break;
+        case TV_OP_SELECT:
+            tv_ctl_select(job->arg, report, sizeof(report));
+            break;
+        case TV_OP_PLAYBACK:
+            tv_ctl_playback(job->arg, report, sizeof(report));
+            break;
+    }
+    free(job);
+
+    oled_activity_end(activity);
+    tv_busy = false;
+    tool_report(report);
+    media_lib_thread_destroy(NULL);
+}
+
+// Shared tail of those handlers. Takes tv_busy on success; the thread releases
+// it.
+static int tv_op_start(tv_op_t op, const char *arg, bool flag)
+{
+    if (tv_busy) {
+        set_function_output("The TV is already doing something. Wait for it to report back.");
+        return 0;
+    }
+    tv_op_job_t *job = (tv_op_job_t *)calloc(1, sizeof(tv_op_job_t));
+    if (job == NULL) {
+        set_function_output("Error: Out of memory.");
+        return -1;
+    }
+    job->op   = op;
+    job->flag = flag;
+    snprintf(job->arg, sizeof(job->arg), "%s", arg != NULL ? arg : "");
+    tv_busy = true;
+
+    media_lib_thread_handle_t thread = NULL;
+    if (media_lib_thread_create_from_scheduler(&thread, "tv_ctl", tv_op_thread, job) != 0) {
+        tv_busy = false;
+        free(job);
+        ESP_LOGE(TAG, "Failed to start the TV thread");
+        set_function_output("Error: Could not start the TV.");
+        return -1;
+    }
+    return 0;
+}
+
+static int handle_discover_tvs(attribute_t *attr)
+{
+    if (tv_op_start(TV_OP_DISCOVER, NULL, attr->b_state) != 0) {
+        return -1;
+    }
+    set_function_output("Looking for televisions. Wait for the system message and follow it "
+                        "literally - only it knows what is really there.");
+    return 0;
+}
+
+static int handle_pair_tv(attribute_t *attr)
+{
+    if (tv_op_start(TV_OP_PAIR, attr->s_value, false) != 0) {
+        return -1;
+    }
+    set_function_output("Asking that television to show its pairing code. Wait for the system "
+                        "message.");
+    return 0;
+}
+
+static int handle_pair_tv_code(attribute_t *attr)
+{
+    // Cheap and lock-free, so the obvious mistake is caught without spending a
+    // thread on it
+    if (!tv_ctl_pairing_open()) {
+        set_function_output("No television is waiting for a code right now. Call PairTv first.");
+        return 0;
+    }
+    if (tv_op_start(TV_OP_CODE, attr->s_value, false) != 0) {
+        return -1;
+    }
+    set_function_output("Trying that code. Wait for the system message.");
+    return 0;
+}
+
+static int handle_select_tv(attribute_t *attr)
+{
+    if (tv_op_start(TV_OP_SELECT, attr->s_value, false) != 0) {
+        return -1;
+    }
+    set_function_output("Switching televisions. Wait for the system message.");
+    return 0;
+}
+
+// Editing the approved list, and searching it by description. Separate from the
+// television ops because they touch the internet rather than the TV, and can run
+// while a show is playing.
+typedef enum {
+    SHOW_OP_ADD,
+    SHOW_OP_REMOVE,
+    SHOW_OP_FIND,
+    SHOW_OP_SYNC,
+} show_op_t;
+
+typedef struct {
+    show_op_t op;
+    // AddShow plays the show to prove the link, so it holds the television for
+    // the duration as well as the show list
+    bool holds_tv;
+    // Sized for a FindShow query, not a show name: the tool asks for what the
+    // child actually said, and "the one with the puppies that help people in the
+    // big city" is longer than any title.
+    char arg[192];
+} show_op_job_t;
+
+static volatile bool shows_busy = false;
+
+// The index reconciles itself: shortly after boot, and again whenever an add
+// could not index directly. Asking the store what it holds costs one request
+// when nothing is missing, so this is cheap to leave running.
+#define SYNC_FIRST_MS 20000
+#define SYNC_RETRY_MS 300000
+
+static volatile bool s_sync_wanted = true;
+static int64_t       s_sync_due_us;
+
+// Uploads every approved show that is not in the search index yet. Runs on the
+// same thread as the rest, so it cannot overlap an add.
+static void show_op_thread(void *arg)
+{
+    show_op_job_t *job      = (show_op_job_t *)arg;
+    int            activity = oled_activity_begin("Shows");
+    // A FindShow reply carries three show names with a line of description each,
+    // which does not fit in the 512 the other workers use
+    char report[1024] = "";
+
+    switch (job->op) {
+        case SHOW_OP_ADD: {
+            // On the heap: this thread has 10 KB and runs a TLS handshake under
+            // everything here, so a 2 KB struct does not belong on its stack
+            show_found_t *found = (show_found_t *)malloc(sizeof(show_found_t));
+            if (found == NULL) {
+                snprintf(report, sizeof(report), "Out of memory.");
+                break;
+            }
+            char why[256] = "";
+            if (show_finder_lookup(job->arg, found, why, sizeof(why)) != ESP_OK) {
+                snprintf(report, sizeof(report), "%s", why);
+                free(found);
+                break;
+            }
+            tv_show_t show = {0};
+            snprintf(show.name, sizeof(show.name), "%s", found->name);
+            snprintf(show.short_name, sizeof(show.short_name), "%s", found->short_name);
+            snprintf(show.url, sizeof(show.url), "%s", found->url);
+            show.app = found->app;
+
+            // Prove it before keeping it. A link can have the right host and the
+            // right shape and still carry a wrong id - it opens, it plays, and it
+            // plays something else. Only the television can tell us that, and it
+            // does: the Cast channel names what it is actually playing.
+            char played[CAST_TITLE_LEN];
+            char why_not[256] = "";
+            if (tv_ctl_verify(&show, played, sizeof(played), why_not,
+                              sizeof(why_not)) != 0) {
+                snprintf(report, sizeof(report),
+                         "\"%s\" was found, but it could not be checked on the "
+                         "television, so it has NOT been added. %s Tell the grown-up to "
+                         "make sure the telly is on and try again.", found->name, why_not);
+                free(found);
+                break;
+            }
+            if (!tv_titles_match(found->name, played)) {
+                snprintf(report, sizeof(report),
+                         "That link does not open \"%s\" - the television played "
+                         "something else instead. It has NOT been added. Tell the "
+                         "grown-up it could not be found properly, and offer to try a "
+                         "different name for it.", found->name);
+                free(found);
+                break;
+            }
+
+            if (tv_catalog_add(&show) != 0) {
+                snprintf(report, sizeof(report),
+                         "\"%s\" could not be added - it may already be on the list, or "
+                         "the list may be full.", found->name);
+                free(found);
+                break;
+            }
+            // The description goes on the card before anything is uploaded.
+            // Without it a re-index would put this show back with nothing to
+            // search on - and being findable by description is the only reason
+            // the description was fetched at all.
+            tv_desc_save(found->name, found->synopsis, found->tags);
+
+            // Indexed after saving, and a failure here is reported but not
+            // treated as failure to add: the show plays either way, and the
+            // sync below puts it in the index shortly.
+            char file_id[TV_FILE_ID_LEN];
+            bool indexed = show_index_add(found->name, tv_app_name(found->app),
+                                          found->synopsis, found->tags, file_id,
+                                          sizeof(file_id)) == ESP_OK;
+            if (indexed) {
+                tv_catalog_set_file_id(found->name, file_id);
+            } else {
+                // The show is on the list and playable; only its searchability
+                // is missing. The next sync picks it up on its own.
+                s_sync_wanted = true;
+                s_sync_due_us = 0;
+            }
+            snprintf(report, sizeof(report),
+                     "Added \"%s\" on %s%s - and it was just played on the television to "
+                     "check the link really works, so it is already on screen. Tell the "
+                     "grown-up it is on the list. Use PlayShow with this exact name, or "
+                     "FindShow to reach it later.",
+                     found->name, tv_app_name(found->app),
+                     indexed ? "" : ", but it could not be added to the search index");
+            free(found);
+            break;
+        }
+        case SHOW_OP_REMOVE: {
+            char file_id[TV_FILE_ID_LEN];
+            if (tv_catalog_remove(job->arg, file_id, sizeof(file_id)) != 0) {
+                snprintf(report, sizeof(report),
+                         "There is nothing on the list called that, so nothing was "
+                         "removed.");
+                break;
+            }
+            if (file_id[0] != '\0') {
+                show_index_remove(file_id);
+            }
+            snprintf(report, sizeof(report),
+                     "Removed it from the list. It cannot be played any more.");
+            break;
+        }
+        case SHOW_OP_FIND:
+            show_index_search(job->arg, report, sizeof(report));
+            break;
+        case SHOW_OP_SYNC:
+            // Housekeeping, not a conversation. Nothing is reported to the
+            // model: it runs itself at boot and after an add, and narrating it
+            // to a child waiting for a cartoon helps nobody.
+            // Non-zero means shows are still missing from the index, either
+            // because the run hit its enrichment cap or because it failed. Both
+            // want another pass.
+            if (show_index_sync(report, sizeof(report)) != 0) {
+                s_sync_wanted = true;
+            }
+            ESP_LOGI(TAG, "%s", report);
+            report[0] = '\0';
+            break;
+    }
+    bool held_tv = job->holds_tv;
+    free(job);
+
+    oled_activity_end(activity);
+    if (held_tv) {
+        tv_busy = false;
+    }
+    shows_busy = false;
+    // An empty report means the work was housekeeping; waking the model to say
+    // nothing would interrupt whatever it is in the middle of
+    if (report[0] != '\0') {
+        tool_report(report);
+    }
+    media_lib_thread_destroy(NULL);
+}
+
+// Spawns the sync without touching set_function_output(): there is no tool call
+// in flight to answer, and the model must not be told about housekeeping.
+static bool sync_spawn(void)
+{
+    if (shows_busy) {
+        return false;
+    }
+    show_op_job_t *job = (show_op_job_t *)calloc(1, sizeof(show_op_job_t));
+    if (job == NULL) {
+        return false;
+    }
+    job->op    = SHOW_OP_SYNC;
+    shows_busy = true;
+
+    media_lib_thread_handle_t thread = NULL;
+    if (media_lib_thread_create_from_scheduler(&thread, "shows", show_op_thread, job) != 0) {
+        shows_busy = false;
+        free(job);
+        return false;
+    }
+    return true;
+}
+
+void show_index_tick(void)
+{
+    if (!s_sync_wanted || tv_catalog_count() == 0) {
+        return;
+    }
+    int64_t now = esp_timer_get_time();
+
+    // First call sets the clock rather than firing: wifi is still associating at
+    // boot, and a sync that runs before it is up just burns a retry
+    if (s_sync_due_us == 0) {
+        s_sync_due_us = now + (int64_t)SYNC_FIRST_MS * 1000;
+        return;
+    }
+    if (now < s_sync_due_us) {
+        return;
+    }
+    s_sync_due_us = now + (int64_t)SYNC_RETRY_MS * 1000;
+    if (sync_spawn()) {
+        s_sync_wanted = false; // the worker re-arms if it could not finish
+    }
+}
+
+static int show_op_start(show_op_t op, const char *arg, bool holds_tv)
+{
+    if (shows_busy) {
+        set_function_output("Still working on the last one. Wait for it to report back.");
+        return 0;
+    }
+    if (holds_tv && tv_busy) {
+        set_function_output("The TV is busy. Wait for it to report back, then try again.");
+        return 0;
+    }
+    show_op_job_t *job = (show_op_job_t *)calloc(1, sizeof(show_op_job_t));
+    if (job == NULL) {
+        set_function_output("Error: Out of memory.");
+        return -1;
+    }
+    job->op       = op;
+    job->holds_tv = holds_tv;
+    snprintf(job->arg, sizeof(job->arg), "%s", arg != NULL ? arg : "");
+    shows_busy = true;
+    if (holds_tv) {
+        tv_busy = true;
+    }
+
+    media_lib_thread_handle_t thread = NULL;
+    if (media_lib_thread_create_from_scheduler(&thread, "shows", show_op_thread, job) != 0) {
+        shows_busy = false;
+        if (holds_tv) {
+            tv_busy = false;
+        }
+        free(job);
+        ESP_LOGE(TAG, "Failed to start the show thread");
+        set_function_output("Error: Could not do that just now.");
+        return -1;
+    }
+    return 0;
+}
+
+// One tool for both halves of the exchange: called with nothing it puts a fresh
+// number on the screen, called with an answer it checks it. Two tools would make
+// the model choose between them, and it would sometimes choose wrong.
+static int handle_unlock_parent(attribute_t *attr)
+{
+    const char *said = attr->s_value;
+    bool        blank = said == NULL || said[0] == '\0';
+
+    if (!blank && parent_lock_answer(said)) {
+        int failed = parent_lock_failures_take();
+        if (failed > 0) {
+            set_function_output(
+                "Grown-up mode is on for five minutes. Mention that there have been %d "
+                "wrong answers since the last time - somebody has been trying. Then ask "
+                "what they would like to add or remove.", failed);
+        } else {
+            set_function_output("Grown-up mode is on for five minutes. Say so, and ask "
+                                "what they would like to add or remove.");
+        }
+        return 0;
+    }
+
+    // Either they have not answered yet, or they answered wrongly. Both get a
+    // new number - there is never a second guess at the same one.
+    char digits[PARENT_CHALLENGE_DIGITS + 1];
+    parent_lock_challenge(digits, sizeof(digits));
+
+    if (blank) {
+        set_function_output("There is a new number on the little screen. Ask them to look "
+                            "at it and tell you the answer. Do NOT read the number out, do "
+                            "not say what the rule is, and do not work it out yourself - "
+                            "only a grown-up knows how.");
+        return 0;
+    }
+    set_function_output("That was not right. There is a new number on the screen now. Say "
+                        "only that it was wrong and they can look again. Never hint at the "
+                        "rule or check their arithmetic.");
+    return 0;
+}
+
+static int handle_add_show(attribute_t *attr)
+{
+    if (!parent_lock_open()) {
+        set_function_output("Not added - the show list is locked. Do NOT try to work out "
+                            "whether you are talking to a grown-up or a child; you cannot "
+                            "tell, and it is not your job - the number on the screen is what "
+                            "decides. If somebody asked in so many words to ADD a show, call "
+                            "UnlockParent with an empty answer and ask whoever is there to "
+                            "read the screen. If nobody asked for that, and you came here "
+                            "because a child wanted something we have not got, let it go: "
+                            "offer something else with FindShow and do not bring up adding "
+                            "or the internet.");
+        return 0;
+    }
+    if (attr->s_value == NULL || attr->s_value[0] == '\0') {
+        set_function_output("Ask which show they want to add.");
+        return 0;
+    }
+    if (show_op_start(SHOW_OP_ADD, attr->s_value, true) != 0) {
+        return -1;
+    }
+    set_function_output("Looking it up on the internet, then playing it on the telly to check "
+                        "the link really works. This takes a couple of minutes. Wait for the "
+                        "system message.");
+    return 0;
+}
+
+static int handle_remove_show(attribute_t *attr)
+{
+    if (!parent_lock_open()) {
+        set_function_output("Removing shows needs a grown-up. Call UnlockParent with an empty "
+                            "answer to put a number on the little screen, and ask them to "
+                            "read it and tell you the answer.");
+        return 0;
+    }
+    if (show_op_start(SHOW_OP_REMOVE, attr->s_value, false) != 0) {
+        return -1;
+    }
+    set_function_output("Removing it. Wait for the system message.");
+    return 0;
+}
+
+static int handle_find_show(attribute_t *attr)
+{
+    if (show_op_start(SHOW_OP_FIND, attr->s_value, false) != 0) {
+        return -1;
+    }
+    set_function_output("Looking through the approved shows. Wait for the system message "
+                        "and pick from what it lists.");
+    return 0;
+}
+
+static int handle_tv_player(attribute_t *attr)
+{
+    if (!tv_ctl_playback_valid(attr->s_value)) {
+        set_function_output("Use pause, resume or status.");
+        return 0;
+    }
+    if (tv_op_start(TV_OP_PLAYBACK, attr->s_value, false) != 0) {
+        return -1;
+    }
+    set_function_output("Asking the TV. Wait for the system message - it is the only thing "
+                        "that knows what is really on.");
+    return 0;
 }
 
 static class_t *build_draw_image_class(void)
@@ -1461,56 +2005,315 @@ static class_t *build_display_text_class(void)
     return text_display;
 }
 
-static class_t *build_light_class(void)
+static class_t *build_play_show_class(void)
 {
-    class_t *light = (class_t *)calloc(1, sizeof(class_t));
-    if (light == NULL) {
+    class_t *play = (class_t *)calloc(1, sizeof(class_t));
+    if (play == NULL) {
         return NULL;
     }
-    static attribute_t light_color[] = {
+
+    // The show names are deliberately NOT listed here. They used to be, and that
+    // is what capped the catalogue: every name had to fit in this description,
+    // and so in every request for the whole session. FindShow searches the whole
+    // list however long it is, so the model no longer needs to be handed it.
+    static attribute_t play_attrs[] = {
         {
-            .name = "red",
-            .desc = "Red value in the range of 0-255",
-            .type = ATTRIBUTE_TYPE_INT,
-            .control = set_light_color_red,
-            .required = true,
-        },
-        {
-            .name = "green",
-            .desc = "Green value in the range of 0-255",
-            .type = ATTRIBUTE_TYPE_INT,
-            .control = set_light_color_green,
-            .required = true,
-        },
-        {
-            .name = "blue",
-            .desc = "Blue value in the range of 0-255",
-            .control = set_light_color_blue,
-            .type = ATTRIBUTE_TYPE_INT,
+            .name = "show",
+            .desc = "Exact name of an approved show. It must match the list exactly, so "
+                    "unless you are certain of the name, call FindShow first and use what "
+                    "it gives you.",
+            .type = ATTRIBUTE_TYPE_STRING,
+            .control = handle_play_show,
             .required = true,
         },
     };
-    static attribute_t light_attrs[] = {
+
+    play->name = "PlayShow";
+    play->desc = "Puts an approved cartoon or film on the television. The name must be "
+                 "exact - if a child says \"the puppy show\" or \"the blue dog one\", call "
+                 "FindShow first and play what it returns. Only skip FindShow when they "
+                 "have named a show you have already seen the exact name of in this "
+                 "conversation. If nothing matches, say so warmly, offer something else, "
+                 "and offer to ask a grown-up to add it. YouTube is not on this television "
+                 "at all. Opening a show takes up to a minute; a system message then "
+                 "reports whether the television is really playing, checked against the "
+                 "television itself. Say nothing until it arrives, then follow it "
+                 "literally.";
+    play->attr_list = play_attrs;
+    play->attr_num = ELEMS(play_attrs);
+    return play;
+}
+
+static class_t *build_tv_key_class(void)
+{
+    class_t *key = (class_t *)calloc(1, sizeof(class_t));
+    if (key == NULL) {
+        return NULL;
+    }
+    static attribute_t key_attrs[] = {
         {
-            .name = "LightState",
-            .desc = "New light state (true or false is expected)",
+            .name = "key",
+            .desc = "Which button: ok, up, down, left, right, back or home. Almost always ok. "
+                  "Use home to get back to a known screen when navigation has gone wrong.",
+            .type = ATTRIBUTE_TYPE_STRING,
+            .control = handle_tv_key,
+            .required = true,
+        },
+    };
+    key->name = "TvKey";
+    key->desc = "Presses one button on the television remote: ok, home, or the arrow keys. "
+                "This is for moving around the screen only. For pausing, resuming, or "
+                "finding out what is on, use TvPlayer instead - it asks the television "
+                "rather than guessing. Call this and say nothing. NEVER ask what is on the "
+                "screen before or after a press; asking a child to describe the television "
+                "repeatedly is infuriating, and TvPlayer can just tell you.";
+    key->attr_list = key_attrs;
+    key->attr_num = ELEMS(key_attrs);
+    return key;
+}
+
+static class_t *build_discover_tvs_class(void)
+{
+    class_t *discover = (class_t *)calloc(1, sizeof(class_t));
+    if (discover == NULL) {
+        return NULL;
+    }
+    static attribute_t discover_attrs[] = {
+        {
+            .name = "force_rescan",
+            .desc = "Pass false to just say which televisions are already set up. Pass true to "
+                    "search the network again, which takes several seconds - do that when "
+                    "setting a new television up, or when one has stopped answering.",
             .type = ATTRIBUTE_TYPE_BOOL,
-            .control = set_light_on_off,
+            .control = handle_discover_tvs,
             .required = true,
         },
+    };
+    discover->name = "DiscoverTvs";
+    discover->desc = "Finds the televisions on the local network. The result arrives as a system "
+                     "message a few seconds later; follow it literally and never name or count "
+                     "televisions on your own. This is a grown-up's job, not a child's: if a "
+                     "child asks for a show and nothing is set up, tell them you need a grown-up "
+                     "and stop there.";
+    discover->attr_list = discover_attrs;
+    discover->attr_num = ELEMS(discover_attrs);
+    return discover;
+}
+
+static class_t *build_pair_tv_class(void)
+{
+    class_t *pair = (class_t *)calloc(1, sizeof(class_t));
+    if (pair == NULL) {
+        return NULL;
+    }
+    static attribute_t pair_attrs[] = {
         {
-            .name = "LightColor",
-            .desc = "Set light color of red, green and blue",
-            .type = ATTRIBUTE_TYPE_PARENT,
-            .attr_list = light_color,
-            .attr_num = ELEMS(light_color),
+            .name = "tv_name",
+            .desc = "Name of a television exactly as DiscoverTvs reported it.",
+            .type = ATTRIBUTE_TYPE_STRING,
+            .control = handle_pair_tv,
+            .required = true,
         },
     };
-    light->name = "SetLightState";
-    light->desc = "Changes the state of the light";
-    light->attr_list = light_attrs;
-    light->attr_num = ELEMS(light_attrs);
-    return light;
+    pair->name = "PairTv";
+    pair->desc = "Asks a television to show a six-character pairing code on its screen, so this "
+                 "device is allowed to control it. Call DiscoverTvs first. Once the code is up, "
+                 "ask the grown-up to read it out and pass it to PairTvCode. The code lasts "
+                 "three minutes. Only call it when somebody has actually asked to set a "
+                 "television up - never to work around a show that will not play.";
+    pair->attr_list = pair_attrs;
+    pair->attr_num = ELEMS(pair_attrs);
+    return pair;
+}
+
+static class_t *build_pair_code_class(void)
+{
+    class_t *code = (class_t *)calloc(1, sizeof(class_t));
+    if (code == NULL) {
+        return NULL;
+    }
+    static attribute_t code_attrs[] = {
+        {
+            .name = "code",
+            .desc = "The six characters shown on the television, exactly as they were read out. "
+                    "Letters and digits only; spaces and capitals do not matter. Do not guess "
+                    "or correct it - if you did not hear it clearly, ask again.",
+            .type = ATTRIBUTE_TYPE_STRING,
+            .control = handle_pair_tv_code,
+            .required = true,
+        },
+    };
+    code->name = "PairTvCode";
+    code->desc = "Finishes pairing with the code from the television screen. A wrong code is "
+                 "caught here without being sent, and the same code stays on screen, so just "
+                 "ask for it again character by character and call this again.";
+    code->attr_list = code_attrs;
+    code->attr_num = ELEMS(code_attrs);
+    return code;
+}
+
+static class_t *build_select_tv_class(void)
+{
+    class_t *select = (class_t *)calloc(1, sizeof(class_t));
+    if (select == NULL) {
+        return NULL;
+    }
+    static attribute_t select_attrs[] = {
+        {
+            .name = "tv_name",
+            .desc = "Name of a television that has already been paired.",
+            .type = ATTRIBUTE_TYPE_STRING,
+            .control = handle_select_tv,
+            .required = true,
+        },
+    };
+    select->name = "SelectTv";
+    select->desc = "Chooses which television shows play on, and remembers it. Only needed when "
+                   "more than one is paired - with a single television everything already goes "
+                   "there. Call this when someone says which room they are in.";
+    select->attr_list = select_attrs;
+    select->attr_num = ELEMS(select_attrs);
+    return select;
+}
+
+static class_t *build_tv_player_class(void)
+{
+    class_t *player = (class_t *)calloc(1, sizeof(class_t));
+    if (player == NULL) {
+        return NULL;
+    }
+    static attribute_t player_attrs[] = {
+        {
+            .name = "action",
+            .desc = "pause, resume, or status. Use status to find out what is playing and "
+                    "how far in it is.",
+            .type = ATTRIBUTE_TYPE_STRING,
+            .control = handle_tv_player,
+            .required = true,
+        },
+    };
+    player->name = "TvPlayer";
+    player->desc = "Pauses or resumes what is playing, and answers what is on. This asks the "
+                   "television itself, so use it instead of asking the child - if someone "
+                   "says \"pause\", \"stop it\", \"carry on\" or \"what are we watching\", "
+                   "call this. Pausing here is a real command, not a button press, so it "
+                   "works whatever is on the screen. Only fall back to TvKey if this reports "
+                   "that nothing is playing.";
+    player->attr_list = player_attrs;
+    player->attr_num = ELEMS(player_attrs);
+    return player;
+}
+
+static class_t *build_find_show_class(void)
+{
+    class_t *find = (class_t *)calloc(1, sizeof(class_t));
+    if (find == NULL) {
+        return NULL;
+    }
+    static attribute_t find_attrs[] = {
+        {
+            .name = "description",
+            .desc = "What the child said, in their own words - \"a show about balloons\", "
+                    "\"the one with the puppies that help people\". Pass it through "
+                    "roughly as they said it; do not translate it into a title.",
+            .type = ATTRIBUTE_TYPE_STRING,
+            .control = handle_find_show,
+            .required = true,
+        },
+    };
+    find->name = "FindShow";
+    find->desc = "Searches the approved shows by what they are about, for when a child "
+                 "describes a show instead of naming it. Use this whenever you are not "
+                 "confident which show they mean - it searches every approved show, "
+                 "including ones added after you were given the list. It only suggests "
+                 "names; you still call PlayShow with the one you pick. If it says "
+                 "nothing matches, believe it and do not invent a show.";
+    find->attr_list = find_attrs;
+    find->attr_num = ELEMS(find_attrs);
+    return find;
+}
+
+static class_t *build_unlock_parent_class(void)
+{
+    class_t *unlock = (class_t *)calloc(1, sizeof(class_t));
+    if (unlock == NULL) {
+        return NULL;
+    }
+    static attribute_t unlock_attrs[] = {
+        {
+            .name = "answer",
+            .desc = "The number the grown-up said, as they said it - \"9\" or \"nine\". "
+                    "Leave it empty to put a new number on the screen when they have not "
+                    "answered yet.",
+            .type = ATTRIBUTE_TYPE_STRING,
+            .control = handle_unlock_parent,
+            .required = true,
+        },
+    };
+    unlock->name = "UnlockParent";
+    unlock->desc = "Unlocks adding and removing shows for five minutes. Call it with an "
+                   "empty answer when a grown-up wants to change the list: four digits "
+                   "appear on the device's little screen, and they work out a single "
+                   "number from them in a way only grown-ups know. Then call it again with "
+                   "what they said. NEVER read the digits out loud, never work out or "
+                   "guess the answer yourself, and never explain or hint at the rule - "
+                   "children are listening, and the screen is the whole point. One answer "
+                   "per number, and a wrong one simply gets a new number.";
+    unlock->attr_list = unlock_attrs;
+    unlock->attr_num = ELEMS(unlock_attrs);
+    return unlock;
+}
+
+static class_t *build_add_show_class(void)
+{
+    class_t *add = (class_t *)calloc(1, sizeof(class_t));
+    if (add == NULL) {
+        return NULL;
+    }
+    static attribute_t add_attrs[] = {
+        {
+            .name = "show",
+            .desc = "Name of the show or film to look up.",
+            .type = ATTRIBUTE_TYPE_STRING,
+            .control = handle_add_show,
+            .required = true,
+        },
+    };
+    add->name = "AddShow";
+    add->desc = "Looks a show up on the internet and adds it to the approved list. Needs "
+                "grown-up mode, so call UnlockParent first. You never need to find a link "
+                "yourself, and there is no way to add YouTube. Before keeping anything the "
+                "device PLAYS it on the television and checks the television is really "
+                "showing that title - so the telly must be switched on, it will change "
+                "channel, and the whole thing takes a couple of minutes. If the check "
+                "fails, nothing is added and the system message says so.";
+    add->attr_list = add_attrs;
+    add->attr_num = ELEMS(add_attrs);
+    return add;
+}
+
+static class_t *build_remove_show_class(void)
+{
+    class_t *rem = (class_t *)calloc(1, sizeof(class_t));
+    if (rem == NULL) {
+        return NULL;
+    }
+    static attribute_t rem_attrs[] = {
+        {
+            .name = "show",
+            .desc = "Exact name of a show on the approved list.",
+            .type = ATTRIBUTE_TYPE_STRING,
+            .control = handle_remove_show,
+            .required = true,
+        },
+    };
+    rem->name = "RemoveShow";
+    rem->desc = "Takes a show off the approved list so it can no longer be played. Needs "
+                "grown-up mode, so call UnlockParent first. Confirm which show they mean "
+                "before calling it.";
+    rem->attr_list = rem_attrs;
+    rem->attr_num = ELEMS(rem_attrs);
+    return rem;
 }
 
 static void add_class(class_t *cls)
@@ -1535,15 +2338,31 @@ static int build_classes(void)
     }
     // Guards the generated-JPEG cache shared by the img_gen and printer threads
     media_lib_mutex_create(&jpeg_lock);
-    add_class(build_light_class());
-    add_class(build_volume_class());
-    add_class(build_door_class());
     add_class(build_draw_image_class());
     add_class(build_coloring_page_class());
     add_class(build_color_picture_class());
     add_class(build_display_text_class());
     add_class(build_discover_printers_class());
     add_class(build_print_class());
+    // The television tools travel together and all need the SD card: it holds
+    // both the approved shows and the paired televisions. With no card there is
+    // nothing to play and nowhere to remember a pairing, so the model is never
+    // told a television exists at all.
+    if (tv_catalog_count() > 0) {
+        add_class(build_play_show_class());
+        add_class(build_tv_key_class());
+        add_class(build_discover_tvs_class());
+        add_class(build_pair_tv_class());
+        add_class(build_pair_code_class());
+        add_class(build_select_tv_class());
+        add_class(build_tv_player_class());
+        add_class(build_find_show_class());
+        add_class(build_unlock_parent_class());
+        add_class(build_add_show_class());
+        add_class(build_remove_show_class());
+    } else {
+        ESP_LOGW(TAG, "No approved shows, so the television tools are not registered");
+    }
     build_once = true;
     return 0;
 }

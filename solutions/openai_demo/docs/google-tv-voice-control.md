@@ -3,6 +3,51 @@
 Scope: **Android TV Remote protocol v2** to the TVs, **OpenAI Realtime** for conversation,
 **ESP32-S3 + OLED + one PTT button** as the device. Approved cartoons only, no YouTube.
 
+## Status
+
+**Implemented and building** as of 2026-08-09. See
+[architecture.md](architecture.md) for how it fits the rest of the firmware; this
+document is the protocol record, including the dead ends, and is what to read
+before changing the recipe or the link formats.
+
+| Piece | Where |
+| --- | --- |
+| Protocol client | `components/atv_remote/` |
+| Recipe, mDNS lookup, session reuse | `main/tv_ctl.c` |
+| Cast channel — what is playing | `components/atv_remote/src/cast_client.c` |
+| Pairing on the device | `components/atv_remote/src/atv_pair.c`, `atv_polo.c` |
+| Approved shows (36 seeded, 16 active) | `/sdcard/shows.jsn`, seeded from `main/tv_catalog.c`, curated in [approved-shows.md](approved-shows.md) |
+| Adding and searching shows | `main/show_finder.c`, `main/show_index.c` |
+| Tools | `main/webrtc.c`, threads `tv_ctl` and `shows` |
+
+Differences from the plan below, all deliberate:
+
+- **Recipe B (Assistant voice) is not built.** It works — it is recorded in §1
+  because it was measured — but the deep-link path is deterministic and needs no
+  TTS, so it is the one in the firmware.
+- **No television is configured anywhere.** They are found over mDNS
+  (`_androidtvremote2._tcp`), identified from their own certificates, and paired
+  on the device — §8 below. `/sdcard/tvs.jsn` remembers them by MAC. Any number
+  can be paired; `SelectTv` chooses between them.
+- **The catalogue is data on the SD card**, seeded from firmware on first boot,
+  so a show is added by voice or by editing `shows.jsn`, not by rebuilding. No
+  card means no approved shows and no television tools.
+- **Playback state comes from the Cast channel**, not from the remote protocol —
+  §10. This is what removed the "ask the child what is on screen" step the plan
+  below assumes throughout.
+- **List editing is built, including launch-and-confirm (§4.2).** `AddShow`
+  resolves the deep link with a hosted web search, then **plays it on the
+  television and checks the title the Cast channel reports** before keeping it.
+  `RemoveShow` takes one off; both sit behind `UnlockParent` and the passphrase in
+  `settings.h`. `FindShow` searches an OpenAI vector store by description. The
+  request queue (§6) is still unbuilt.
+- **Only Disney+ is switched on.** `TV_ENABLE_*` in `tv_ctl.h`. Disney+ is the
+  only form opened on hardware and seen to play; Netflix, Prime and Hulu follow
+  current provider documentation and are **unverified**, so they are compiled out.
+  Their shows stay in `shows.jsn` and are skipped at load, so enabling one later
+  costs a rebuild and nothing else. Enable a service only after proving its link
+  form end to end.
+
 Everything below marked ✅/❌ was measured on a **Chromecast with Google TV**
 (`sw 6.9.906821247`, `192.168.0.187`) on 2026-08-08, not inferred from documentation.
 
@@ -179,22 +224,28 @@ Android deep-link format is unverified); a parent pasting URLs (the device has o
 
 ### 4.2 Nothing enters the list unproven
 
-The model's answer is never trusted. It is checked, then **demonstrated**:
+The model's answer is never trusted. It is checked, then **demonstrated** — and as
+built, the television is what confirms it, not the parent:
 
 ```
 Parent  "Add Bluey"
-ESP32   find_show_url("Bluey")  → Responses API + web_search → URL
-ESP32   validate: host ∈ whitelist, path matches that provider's shape
-ESP32   launch it on the TV
-Model   "Is Bluey on the screen?"
-Parent  "yes"
-ESP32   save to NVS
+ESP32   show_finder_lookup("Bluey")  → Responses API + web_search → URL
+ESP32   validate: service enabled, host + path match that provider's shape
+ESP32   tv_ctl_verify()  → HOME, launch, press ok, watch the Cast channel
+TV      MEDIA_STATUS: playerState PLAYING, title "Bluey"
+ESP32   tv_titles_match("Bluey", "Bluey")  → save to /sdcard/shows.jsn
 ```
 
-A hallucinated or stale URL fails visibly at the launch step and is discarded. Every entry that
-reaches NVS has been seen working on the actual TV, which is a stronger guarantee than any
-resolver could give — and it makes the list self-repairing when a provider changes URL formats
-again, as Disney+ already has once.
+The title check is the point. A hallucinated or stale URL usually fails at the
+launch step, but the nastier case is a **well-formed link with a wrong id**: it
+opens, it plays, and it plays something else entirely. Only reading the title back
+catches that, and only the Cast channel (§8b) can supply it — which is why this
+step was impossible before that channel was found, and why the earlier design
+asked the parent instead.
+
+Every entry that reaches the approved list has therefore been seen playing the
+right thing on the actual TV. That also makes the list self-repairing when a
+provider changes URL formats again, as Disney+ already has once.
 
 ### 4.3 From media screen to playing
 
@@ -213,7 +264,12 @@ Bot   → tv_key("ok")
 
 `ok` alone is expected to cover most cases — Disney+ landed on Continue/Play both times it was
 tested. The direction keys exist for the cases it doesn't, notably Netflix's profile picker, which
-appears on every launch. The child is the sensor the protocol refuses to be.
+appears on every launch.
+
+**Superseded by §10.** This exchange is what the design looked like before the
+Cast channel was found. `PlayShow` now presses OK itself and checks the result, so
+the child is asked only when the television could not be read — and `TvPlayer`
+answers "what are we watching" without asking anyone.
 
 ### Enforcement, unchanged and still structural
 
@@ -237,7 +293,7 @@ list, and the device — not the model — turns that name into speech.
 | **0** | Framework: class-level `invoke`, `enum_vals` on `attribute_t`, tool worker task, `oled_display_clear_content()` (§7). | ½ day |
 | **1** | `components/atv_remote/`: TLS + varint framing + configure/set_active/ping + `launch()` + `send_key()` + **persistent session**. Pair off-device (§8). Console `tv play <name>`. | 2 days |
 | **2** | Recipe A end to end from the console: launch entity URL, then `tv_key`. | ½ day |
-| **3** | `find_show_url` (§4.1) + validation + launch-and-confirm (§4.2); NVS list. | 1 day |
+| **3** | `find_show_url` (§4.1) + validation + launch-and-confirm (§4.2); SD card list. **Built** — `show_finder.c`, `tv_ctl_verify()`. | 1 day |
 | **4** | `play_show`/`list_shows`/`tv_key` as Realtime tools, OLED states, optimistic ack, PTT pre-warm. **Flow A works end to end.** | 1 day |
 | **5** | `request_show`, `manage_list`, passphrase parent mode, journal, `session.update` refresh. | 1 day |
 
@@ -291,25 +347,154 @@ catalogue, and the child is talking, not reading.
 
 ---
 
-## 8. Pairing, once, off-device
+## 8. Pairing, on the device
 
-The client certificate *is* the identity. Pair the same cert with both TVs from a PC; the firmware
-then never implements port 6467.
-
-```bash
-pip install androidtvremote2      # needs a Python with pip — 3.12 here, 3.10 had none
-python -m androidtvremote2 --host 192.168.0.187    # 6-char HEX code on the TV
-```
-
-Working scripts from this session are in the scratchpad: `pair.py`, `play.py`, `voice_cmd.py`,
-`launch.py`, `press.py`, `scan_atv.py`.
+The client certificate *is* the identity, and one certificate pairs with any
+number of televisions. It is generated off-device and embedded:
 
 ```cmake
 EMBED_TXTFILES "certs/client.crt" "certs/client.key"
 ```
 
-Gitignore `main/certs/`. The client name (`openai-esp32`) is what appears under
+Gitignore `main/certs/` — whoever holds it holds every TV the device has been
+given. The client name (`Kids Voice Remote`) is what appears under
 *Settings → Remotes & Accessories*, which is also where it gets revoked.
+
+**Pairing itself runs on the device**, over polo on port 6467
+(`components/atv_remote/atv_pair.c`). The television shows a six-character code
+and a grown-up reads it out — which works precisely because this device has the
+Realtime model listening. Having one button is no obstacle when the code arrives
+by voice.
+
+The ladder, all `OuterMessage` with a `status` and a `type`:
+
+| # | Message | type |
+| --- | --- | --- |
+| 1 | pairing_request (client name) | 10 |
+| 2 | pairing_request_ack | 11 |
+| 3 | options (hex, 6 symbols) | 20 |
+| 4 | configuration | 30 |
+| 5 | configuration_ack | 31 |
+| 6 | secret | 40 |
+| 7 | secret_ack | 41 |
+
+The secret is `SHA-256(client_modulus ‖ client_exponent ‖ server_modulus ‖
+server_exponent ‖ code_bytes[1..2])`, over **minimal-length big-endian** RSA
+values — not DER, which prepends `0x00`, and not `mbedtls_rsa_export_raw()`,
+which zero-pads. `atv_tls_rsa_bytes()` uses `mbedtls_mpi_size()` +
+`mbedtls_mpi_write_binary()` for exactly this reason.
+
+The **first byte of the code is a checksum over the digest**, so a misheard code
+is rejected locally with nothing sent and the session left open — the model just
+asks for it again, and the code on screen is still valid. That matters when the
+code arrives by speech recognition.
+
+⚠ **The tags collide with the remote channel.** `c2 02` is `remote_start` on 6466
+and `secret` on 6467. Decoding polo with the remote decoder silently mistakes one
+for the other, which is why `atv_polo.c` is a separate decoder with its own
+regression test rather than a few extra cases in `atv_proto.c`.
+
+`atv_identify()` uses the same port to read a television's name and MAC out of its
+certificate **without pairing** — the certificate is presented before anything is
+checked — and puts nothing on screen. That is what makes discovery safe to run at
+any time.
+
+---
+
+## 8b. The Cast channel — what is actually playing
+
+The remote protocol reports **no playback state at all**. Home Assistant's
+integration, which speaks this exact protocol, documents its media player as
+having *"assumed playback state since the Android TV Remote API doesn't provide
+playback status"*. Everything it does expose:
+
+| Data | Message |
+| --- | --- |
+| power on/off | `remote_start.started` |
+| volume level / max / muted | `remote_set_volume_level` |
+| foreground app package | `remote_ime_key_inject.app_info.app_package` |
+| make, model, software version | `remote_configure.device_info` |
+
+Port **8009** is a different story. Google TV bridges the foreground app's media
+session onto the Cast channel, so apps launched **natively** — not cast to the
+device — report full status. Measured against a Chromecast with Google TV with
+Disney+ open on the device:
+
+```
+appId       AndroidNativeApp
+displayName Disney+
+title       101 Dalmatians (Series)
+subtitle    S1:E1 You Slipped a Disk / Chow About That?
+playerState PLAYING   currentTime 870.288 / 1381
+supportedMediaCommands 79   (PAUSE|SEEK|STREAM_VOLUME|STREAM_MUTE|SKIP_FORWARD)
+```
+
+✅ This works for natively launched Netflix/Disney+/Prime/Hulu. Netflix removing
+Google Cast *sender* support is about sending content **to** the device and does
+not affect reading status back.
+
+**Wire format.** A `CastMessage` is a protobuf envelope around a JSON payload:
+
+| # | Field | |
+| --- | --- | --- |
+| 1 | protocol_version | varint, CASTV2_1_0 = 0 |
+| 2 | source_id | string, `sender-0` |
+| 3 | destination_id | string, `receiver-0` or the app's transport id |
+| 4 | namespace | string |
+| 5 | payload_type | varint, STRING = 0 |
+| 6 | payload_utf8 | string, the JSON |
+
+⚠ Framed with a **4-byte big-endian length**, not the varint the remote channel
+uses. All fields are proto2 `required`, so fields 1 and 5 are on the wire even
+though both are zero.
+
+The handshake, verified byte-exact against a real television and kept as golden
+vectors in the host tests:
+
+1. TLS to 8009 — **no client certificate, no server verification, no pairing**
+2. `CONNECT` → `receiver-0` on `…tp.connection`
+3. `GET_STATUS` → `receiver-0` on `…receiver` → `RECEIVER_STATUS`, giving
+   `displayName` and the app's `transportId`
+4. `CONNECT` → that transport id
+5. `GET_STATUS` → transport id on `…media` → `MEDIA_STATUS`
+6. answer every `PING` with `PONG`, or the television closes the channel
+
+⚠ The transport id is a UUID that **changes on every relaunch**, so it is re-read
+on each status call; a stale one is silently ignored rather than refused.
+
+⚠ There is **no authentication on this channel**. Anything on the LAN can read
+what a television is playing and press pause on it. That is a property of the
+television. It is why launching still goes through the paired channel, and why
+nothing read here decides what may play.
+
+### ⚠ Cast names an app only once media is loaded
+
+Measured on the Bedroom TV, walking the whole recipe and reading `RECEIVER_STATUS`
+at each step:
+
+| Step | `displayName` | `playerState` |
+|---|---|---|
+| idle | `None` | — |
+| after `HOME` | `None` | — |
+| **after the deep link, on the show's details page** | **`None`** | — |
+| after `DPAD_CENTER` | `Disney+` | `PLAYING` |
+
+There is **no `applications` array at all** until something is playing. A details
+page is therefore indistinguishable from the launcher on this channel, and the
+remote channel is no help either — `current_app` read `''` throughout.
+
+This broke the OK-press guard on real hardware: it required Cast to name an
+approved app before allowing `DPAD_CENTER`, so the press was refused every time,
+in exactly the state the button exists for. Left and right were unaffected and
+worked, which is the tell.
+
+So "is it safe to press OK" cannot be answered by looking. It is answered by
+remembering: `tv_ctl.c` keeps `s_opened`, set when a deep link goes out on a live
+session and cleared by `HOME` or a dropped session. OK is allowed when Cast names
+an approved app **or** when Cast names nothing and we opened one. It is refused
+when Cast names something else, or when nothing was opened - which is still the
+case on the launcher, so the guard against opening an arbitrary home-row app
+(YouTube among them) is intact.
 
 ---
 
@@ -350,6 +535,51 @@ static int encode_launch(uint8_t *out, size_t cap, const char *link)
 }
 ```
 
+### Pairing, port 6467 (polo)
+
+A different protobuf from the remote channel, same varint length framing. Every
+message is an `OuterMessage` carrying `protocol_version = 2` (field 1) and
+`status` (field 2, `STATUS_OK = 200`), plus one payload:
+
+| # | Field | Direction |
+|---|---|---|
+| 10 | `pairing_request` `{service_name, client_name}` | out |
+| 11 | `pairing_request_ack` `{server_name}` | in |
+| 20 | `options` `{input_encodings[], output_encodings[], preferred_role}` | both |
+| 30 | `configuration` `{encoding, client_role}` | out |
+| 31 | `configuration_ack` | in |
+| 40 | `secret` `{secret: bytes}` | out |
+| 41 | `secret_ack` `{secret: bytes}` | in |
+
+`Options.Encoding` is `{type, symbol_length}`; `ENCODING_TYPE_HEXADECIMAL = 3`,
+`ROLE_TYPE_INPUT = 1`, and the code is 6 symbols. Other statuses to expect:
+`STATUS_ERROR = 400`, `STATUS_BAD_CONFIGURATION = 401`, `STATUS_BAD_SECRET = 402`.
+
+Golden encodings, verified against the reference implementation:
+
+```
+pairing_request("atvremote", "openai-esp32")
+  08 02 10 c8 01 52 19 0a 09 61 74 76 72 65 6d 6f 74 65
+  12 0c 6f 70 65 6e 61 69 2d 65 73 70 33 32
+options(hex, 6, input)
+  08 02 10 c8 01 a2 01 08 0a 04 08 03 10 06 18 01
+configuration(hex, 6, input)
+  08 02 10 c8 01 f2 01 08 0a 04 08 03 10 06 10 01
+secret(32 bytes)
+  08 02 10 c8 01 c2 02 22 0a 20 <32 bytes>
+```
+
+**The secret** is
+`SHA-256(client_modulus ‖ client_exponent ‖ server_modulus ‖ server_exponent ‖ code[2:])`,
+where each part is the raw bytes of its hex representation — the reference builds
+them as `f"{modulus:X}"` and `f"0{exponent:X}"`, so the exponent is zero-padded to
+an even length and the modulus is not. The first two characters of the displayed
+code are a checksum and are **not** hashed; only the last four are.
+
+**No certificate generation is needed.** Pairing registers whichever client
+certificate the TLS connection presented, so one cert can be paired with any
+number of TVs.
+
 Keycodes: HOME 3, DPAD_CENTER 23, POWER 26, MEDIA_PLAY_PAUSE 85.
 
 **RAM** `CONFIG_MBEDTLS_EXTERNAL_MEM_ALLOC=y` + PSRAM already set. Add
@@ -370,8 +600,9 @@ session), keycode typing (letter grid), `intent://` (unparsed), `android-app://`
 on 14 Nov 2014**; Amazon's own docs say deep-link structure is *"known only to the app"*; Disney+
 and Hulu never had one.
 
-Entity URLs therefore come from `find_show_url` (§4.1) — a device-side function tool calling the
-Responses API with `web_search` — never from the model's memory, never from a human typing.
+Entity URLs in the shipped list were resolved by hand from each provider's own site. `find_show_url`
+(§4.1) is the design for doing that on the device; it is **built** as `show_finder.c`, and `tv_ctl_verify()` plays each candidate before it is kept. What is certain either way:
+the URL never comes from the model's memory.
 
 Also ruled out: **`web_search` as a Realtime tool type.** Realtime accepts only `function` and
 `mcp`; there is no search connector, and the 2026 web-search work was Responses-API-only. Don't

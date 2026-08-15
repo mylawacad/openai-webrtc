@@ -101,3 +101,6 @@ monitor_*.txt
 # Custom user settings
 user_config.h
 local_config.h
+
+# Google TV client certificate - paired identity for the TVs
+main/certs/

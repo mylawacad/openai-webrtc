@@ -102,6 +102,15 @@ int openai_ptt_release(void);
 void query_webrtc(void);
 
 /**
+ * @brief  Keep the show search index in step with the approved list
+ *
+ * @note   Call from the main loop. Cheap and non-blocking - it only decides
+ *         whether to spawn the work on the `shows` thread, and does nothing at
+ *         all once the index agrees with the catalogue.
+ */
+void show_index_tick(void);
+
+/**
  * @brief  Start WebRTC
  *
  * @param[in]  url  Signaling URL

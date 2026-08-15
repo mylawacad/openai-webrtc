@@ -74,6 +74,29 @@ extern "C" {
  */
 #define DEFAULT_PLAYBACK_VOL (85)
 
+/* Unlocking the show list needs no secret here. The device shows four random
+ * digits on its screen and the grown-up answers with their digital root - see
+ * parent_lock.h. There is nothing to configure and nothing to leak. */
+
+/**
+ * @brief  OpenAI vector store holding the searchable show descriptions
+ *
+ * @note   This is what lets a child ask for "the one with the balloons" instead
+ *         of a title. Create one at https://platform.openai.com/storage and put
+ *         its vs_... id here.
+ *
+ *         Leave it empty to turn the feature off: the device then falls back to
+ *         the model matching names against the list, which works well enough up
+ *         to something like a hundred shows.
+ */
+#define SHOWS_VECTOR_STORE_ID ""
+
+/* Televisions are NOT configured here. They are found over mDNS and paired on
+ * the device - a grown-up says "find the TV", then reads out the six-character
+ * code that appears on screen. What is learned that way is remembered on the SD
+ * card in /sdcard/tvs.jsn, keyed on the MAC from each television's own
+ * certificate. */
+
 #ifdef __cplusplus
 }
 #endif

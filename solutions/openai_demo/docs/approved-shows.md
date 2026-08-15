@@ -8,8 +8,22 @@ flagged ⚠️ rather than quietly included.
 
 **Verification status:** only `Mickey Mouse Clubhouse` has been launched on the actual TV and
 confirmed playing. The rest come from official provider search results — high confidence on the
-URL form, unproven on the TV. The launch-and-confirm step in design doc §4.2 is what closes that
-gap, one show at a time.
+URL form, unproven on the TV.
+
+This file is the research record and lists more titles than the firmware ships. The shipped list is
+36 of them; see §8.
+
+**The list is no longer edited here.** A grown-up says the passphrase and then
+"add Bluey", and `AddShow` resolves the deep link with a hosted web search, checks
+the service and link shape, **plays it on the television and confirms the title**,
+then writes it to `/sdcard/shows.jsn` and indexes it for search. This file remains
+the record of what the seed was and how the URL forms were established.
+
+⚠️ **Only Disney+ is switched on** (`TV_ENABLE_*` in `main/tv_ctl.h`). Of the 36
+seeded shows, the 16 Disney+ ones load; the 15 Netflix, 3 Prime and 2 Hulu entries
+are written to the card but skipped, because those link forms have never been
+opened on real hardware. Prove a form end to end, then set its flag and rebuild —
+its shows come back on their own.
 
 ---
 
@@ -126,8 +140,7 @@ Thin, and §6 explains why.
 Tumble Leaf returned four separate ASINs, one per season; Pete the Cat returned nine. There is no
 single "the show" URL. Consequences for the design:
 
-- `show_t.url` can't hold one link for a Prime title. Either store season 1 and accept it, or the
-  struct needs a small array.
+- `tv_show_t.url` can't hold one link for a Prime title. The shipped list stores season 1.
 - The 8-year-old asking for "Tumble Leaf" gets season 1 every time unless something tracks progress.
 - Worth testing on the TV: whether launching a season ASIN lands somewhere sensible, or dumps you
   at an unhelpful season page.
@@ -166,55 +179,29 @@ Not padding the list with guesses:
 
 ---
 
-## 8. Seed array
+## 8. Where this list lives
 
-```c
-typedef struct { const char *name; uint8_t app; const char *url; } seed_entry_t;
+The tables above are the research record. The list the firmware actually ships is
+`g_seed[]` in [../main/tv_catalog.c](../main/tv_catalog.c), written to
+`/sdcard/shows.jsn` on first boot and edited as data from then on — see the
+Google TV section of [architecture.md](architecture.md).
 
-static const seed_entry_t g_seed[] = {
-  /* --- Disney+ --- */
-  { "Bluey",                       TV_APP_DISNEY,  "https://www.disneyplus.com/browse/entity-fa6973b9-e7cf-49fb-81a2-d4908e4bf694" },
-  { "Chip 'n Dale's Rescue Rangers",TV_APP_DISNEY, "https://www.disneyplus.com/browse/entity-e726147e-3ac5-4ecf-b5f4-debf38e9a78a" },
-  { "Mickey Mouse Clubhouse",      TV_APP_DISNEY,  "https://www.disneyplus.com/browse/entity-eb0bb177-6278-48ec-902d-4efb916a7a39" },
-  { "Mickey Mouse Funhouse",       TV_APP_DISNEY,  "https://www.disneyplus.com/browse/entity-5d98f826-b31c-4661-bd65-90e95e630bdd" },
-  { "Puppy Dog Pals",              TV_APP_DISNEY,  "https://www.disneyplus.com/browse/entity-87e268f4-1dc3-4fd3-8e41-41dc246eed02" },
-  { "Doc McStuffins",              TV_APP_DISNEY,  "https://www.disneyplus.com/browse/entity-e6d3337a-4efc-4143-97e1-afc505a40a48" },
-  { "Bear in the Big Blue House",  TV_APP_DISNEY,  "https://www.disneyplus.com/browse/entity-89d30dcb-5584-434b-b990-beb3ccc0dce4" },
-  { "Alice's Wonderland Bakery",   TV_APP_DISNEY,  "https://www.disneyplus.com/browse/entity-1d2914e7-7a77-47d4-a9eb-706e78f6ad92" },
-  { "Muppet Babies",               TV_APP_DISNEY,  "https://www.disneyplus.com/browse/entity-3961b209-f436-4f51-8f99-6b2de6cf39b4" },
-  { "Sofia the First",             TV_APP_DISNEY,  "https://www.disneyplus.com/browse/entity-bc455c45-a11d-43fe-ac7d-3afdfc264909" },
-  { "Vampirina",                   TV_APP_DISNEY,  "https://www.disneyplus.com/browse/entity-f8943a45-a9dd-4554-92ba-5c43560ee888" },
-  { "Winnie the Pooh",             TV_APP_DISNEY,  "https://www.disneyplus.com/browse/entity-12f24f7f-e650-4fa2-93ff-50e339c56b22" },
-  { "The Aristocats",              TV_APP_DISNEY,  "https://www.disneyplus.com/browse/entity-ddf5fd68-acd7-47ae-8632-22aa3b6a4ba8" },
-  { "Luca",                        TV_APP_DISNEY,  "https://www.disneyplus.com/browse/entity-f28b825f-c207-406b-923a-67f85e6d90e0" },
+The tables above list more than ships — they are everything that resolved. The
+list is not duplicated in C here, because a second copy would drift from the one
+that actually runs.
 
-  /* --- Netflix --- */
-  { "Gabby's Dollhouse",           TV_APP_NETFLIX, "https://www.netflix.com/title/81009946" },
-  { "Puffin Rock",                 TV_APP_NETFLIX, "https://www.netflix.com/title/80044965" },
-  { "Trash Truck",                 TV_APP_NETFLIX, "https://www.netflix.com/title/80234731" },
-  { "Ask the StoryBots",           TV_APP_NETFLIX, "https://www.netflix.com/title/80108159" },
-  { "StoryBots Answer Time",       TV_APP_NETFLIX, "https://www.netflix.com/title/81091578" },
-  { "Octonauts",                   TV_APP_NETFLIX, "https://www.netflix.com/title/80020935" },
-  { "Octonauts Above and Beyond",  TV_APP_NETFLIX, "https://www.netflix.com/title/81154899" },
-  { "Shaun the Sheep",             TV_APP_NETFLIX, "https://www.netflix.com/title/70155567" },
-  { "The Magic School Bus",        TV_APP_NETFLIX, "https://www.netflix.com/title/70264612" },
-  { "The Magic School Bus Rides Again", TV_APP_NETFLIX, "https://www.netflix.com/title/80108373" },
-  { "Waffles and Mochi",           TV_APP_NETFLIX, "https://www.netflix.com/title/81035680" },
-  { "Green Eggs and Ham",          TV_APP_NETFLIX, "https://www.netflix.com/title/80057250" },
-  { "Ada Twist Scientist",         TV_APP_NETFLIX, "https://www.netflix.com/title/80198673" },
-  { "Chip and Potato",             TV_APP_NETFLIX, "https://www.netflix.com/title/80213643" },
-  { "Hilda",                       TV_APP_NETFLIX, "https://www.netflix.com/title/80115346" },
+Adding a show means editing `shows.jsn` on the card:
 
-  /* --- Prime Video (season 1 only; see §6) --- */
-  { "Tumble Leaf",                 TV_APP_PRIME,   "https://www.primevideo.com/detail/0QSRG0AVZB88E1CTXU737QPM7N" },
-  { "Pete the Cat",                TV_APP_PRIME,   "https://www.primevideo.com/detail/0TVNLRJYW8KQVILEXQWJUHOCAP" },
-  { "The Stinky and Dirty Show",   TV_APP_PRIME,   "https://www.primevideo.com/detail/0U44E08N4F3GMFVIDRHREE3UU7" },
-
-  /* --- Hulu --- */
-  { "Curious George",              TV_APP_HULU,    "https://www.hulu.com/series/curious-george-29a4727e-6ac4-4b99-9e91-08c8d872c733" },
-  { "Oddbods",                     TV_APP_HULU,    "https://www.hulu.com/series/oddbods-08833ac4-a22c-441a-9fc2-b6d9ce9ef34e" },
-};
+```json
+{ "name": "Bluey", "short": "Bluey", "app": "disney",
+  "url": "https://www.disneyplus.com/browse/entity-fa6973b9-e7cf-49fb-81a2-d4908e4bf694" }
 ```
+
+`app` is one of `disney`, `netflix`, `prime`, `hulu`. `short` is what the OLED
+shows, 16 characters. An entry the firmware cannot parse is skipped with its name
+logged, and the file is never rewritten behind your back.
+
+---
 
 ## 9. Deliberately excluded
 

@@ -73,6 +73,26 @@ int oled_display_image(const uint8_t *bitmap, size_t size);
 int oled_display_status(const char *status);
 
 /**
+ * @brief  Hold a message on the status line until it is released
+ *
+ * @note   For something a person has been asked to read off the screen. An
+ *         ordinary status update ("Talking", "Ready") is still recorded
+ *         underneath but is not painted, so releasing shows whatever is current
+ *         by then.
+ *
+ *         Releases an image if one holds the panel - there is no point pinning
+ *         something nobody can see.
+ *
+ *         Cheap and non-blocking, like oled_display_status().
+ */
+int oled_display_pin(const char *text);
+
+/**
+ * @brief  Release a pinned message
+ */
+int oled_display_unpin(void);
+
+/**
  * @brief Mark a background tool as running (right zone of the status line)
  *
  * @note Independent of oled_display_status(), which owns the conversation state

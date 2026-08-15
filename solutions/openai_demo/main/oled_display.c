@@ -64,6 +64,9 @@ static lv_obj_t *activity_label = NULL;
 // The status text lives in these variables, not in the labels, so it can be
 // re-rendered after an image releases the screen
 static char state_text[20];
+// Held on the status line until explicitly released, over the top of whatever
+// the conversation is doing. Empty when nothing is pinned.
+static char pinned[20];
 static struct {
     bool in_use;
     char name[ACTIVITY_NAME_MAX];
@@ -305,7 +308,12 @@ static void render_status_locked(void)
         lv_obj_set_width(state_label, LCD_H_RES);
     }
 
-    lv_label_set_text(state_label, state_text);
+    // A pinned message outranks the conversation state. Only the grown-up
+    // challenge uses this: its digits have to survive the model answering, and
+    // "Talking" lands on the status line about a second later - which made the
+    // number unreadable and the whole unlock unusable. state_text still tracks
+    // the real state underneath, so unpinning shows whatever is current.
+    lv_label_set_text(state_label, pinned[0] != '\0' ? pinned : state_text);
 }
 
 // Redraw unless an image owns the panel, in which case the change is kept in the
@@ -332,6 +340,27 @@ int oled_display_status(const char *status)
         return -1;
     }
     snprintf(state_text, sizeof(state_text), "%s", status);
+    return refresh_status();
+}
+
+int oled_display_pin(const char *text)
+{
+    if (!oled_initialized || !state_label || !text) {
+        return -1;
+    }
+    snprintf(pinned, sizeof(pinned), "%s", text);
+    // Releases the panel if an image holds it: a pinned message is something
+    // somebody has been asked to read, so it has to be on screen now
+    oled_display_release_image();
+    return refresh_status();
+}
+
+int oled_display_unpin(void)
+{
+    if (!oled_initialized || !state_label) {
+        return -1;
+    }
+    pinned[0] = '\0';
     return refresh_status();
 }
 

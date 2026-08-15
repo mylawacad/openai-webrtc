@@ -44,6 +44,8 @@ Thread affinity is assigned by `thread_scheduler()` in `main.c` **by thread name
 | `pc_task`, `pc_send`, `Adec`, `rec2play` | 1 | audio/WebRTC — keep this core clear |
 | `img_gen` | 0 | blocking HTTPS + JPEG decode |
 | `printer` | 0 | mDNS scan + IPP upload |
+| `tv_ctl` | 0 | mDNS discovery, pairing, two mbedTLS sessions to the TV, multi-second settles |
+| `shows` | 0 | web search + vector store uploads for the parent tools |
 
 New blocking tools: add a named entry pinned to **core 0**, priority ≤ 5.
 
@@ -97,9 +99,11 @@ the line can be repainted after an image releases the screen.
 old `img_gen` thread was still parked inside `esp_http_client_read()` on it —
 a use-after-free, then a double free when that thread cleaned up too.
 
-Both `DrawImage` and the printer tools now hold a plain busy flag
-(`image_generation_in_progress`, `printer_busy`) and refuse a second call while
-one is running. **Clear the flag in the worker thread, not on each failure path
+`DrawImage`, the printer tools and the TV tools now hold a plain busy flag
+(`image_generation_in_progress`, `printer_busy`, `tv_busy`) and refuse a second
+call while one is running. For the TV there is a second reason: the play recipe
+and the keypress that follows it must run on one connection, so overlapping them
+would land the press on whatever the other request just put on screen. **Clear the flag in the worker thread, not on each failure path
 inside the work function** — `draw_image_blocking()` has thirteen of them, and
 missing one wedges the tool off permanently.
 
